@@ -26,7 +26,7 @@ docker compose up -d --no-build
 docker compose ps
 ```
 
-密钥初始化命令仅适用于首次安装；若 .env 已存在，不要覆盖，应保留原密钥。默认宿主机监听 0.0.0.0:8080，可通过服务器 IP 访问。通过 .env 中的 `TGB_BIND_ADDR` 和 `TGB_PORT` 自定义监听地址及宿主机端口；容器内部 HTTP 端口为 80（默认宿主机映射 8080:80）。固定容器名为 `telegram-backup`（应用）、`telegram-backup-postgres`（数据库）、`telegram-backup-migrate`（一次性迁移任务）。Compose 项目名、服务名保持不变；每台宿主机仅支持一套使用这些固定名称的部署。公网访问请限制防火墙来源并使用可信 HTTPS 反向代理，避免明文传输管理令牌；仅代理访问时可将 TGB_BIND_ADDR 设为 127.0.0.1。使用 .env 中的管理令牌登录。后台会话默认有效 30 天（TGB_ADMIN_SESSION_DAYS，1–90 天），刷新和服务重启后保留，退出立即撤销。默认 Cookie 仅通过 HTTPS 发送；可信本地 HTTP 或 SSH 隧道访问可在 .env 显式设置 TGB_ADMIN_COOKIE_SECURE=false，禁止明文公网登录。升级后需要重新登录一次，原 Bearer API 仍兼容。保留并安全备份数据库、加密密钥和 `data/app`；不要删除生产数据目录。
+密钥初始化命令仅适用于首次安装；若 .env 已存在，不要覆盖，应保留原密钥。默认宿主机监听 0.0.0.0:8080，可通过服务器 IP 访问。通过 .env 中的 `TGB_BIND_ADDR` 和 `TGB_PORT` 自定义监听地址及宿主机端口；容器内部 HTTP 端口为 80（默认宿主机映射 8080:80）。固定容器名为 `telegram-backup`（应用）、`telegram-backup-postgres`（数据库）、`telegram-backup-migrate`（一次性迁移任务）。Compose 项目名、服务名保持不变；每台宿主机仅支持一套使用这些固定名称的部署。公网访问请限制防火墙来源并使用可信 HTTPS 反向代理，避免明文传输管理令牌；仅代理访问时可将 TGB_BIND_ADDR 设为 127.0.0.1。使用 .env 中的管理令牌登录。`TGB_ADMIN_TOKEN` 最少 8 字节；建议继续使用 32 字节随机值（64 位十六进制），特别是公网部署。后台会话默认有效 30 天（TGB_ADMIN_SESSION_DAYS，1–90 天），刷新和服务重启后保留，退出立即撤销。默认 Cookie 仅通过 HTTPS 发送；可信本地 HTTP 或 SSH 隧道访问可在 .env 显式设置 TGB_ADMIN_COOKIE_SECURE=false，禁止明文公网登录。升级后需要重新登录一次，原 Bearer API 仍兼容。保留并安全备份数据库、加密密钥和 `data/app`；不要删除生产数据目录。
 
 1. 添加 Telegram API ID / Hash，选择二维码或国际区号手机号验证码登录，并完成可选的 2FA。Telegram 决定站内验证码、短信或电话渠道；不保证短信，官方客户端专属挑战及邮箱设置流程请改用扫码。验证码重发受 Telegram next_type/timeout 和本地次数限制，单次授权最长五分钟。请通过 HTTPS 或可信本地隧道输入敏感凭据。
 2. 配置 Google Drive。支持桌面 OAuth Token 导入；直接网页授权需自己的 Web OAuth Client、Drive API 和精确的 HTTPS 回调 `TGB_GOOGLE_REDIRECT_URI`。

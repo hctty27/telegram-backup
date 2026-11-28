@@ -14,8 +14,13 @@ func TestDashboardAuthentication(t *testing.T){
  pool,err:=pgxpool.New(context.Background(),"postgres://unused:unused@127.0.0.1:1/unused")
  if err!=nil{t.Fatal(err)};defer pool.Close()
  assets:=fstest.MapFS{"index.html":&fstest.MapFile{Data:[]byte("test dashboard")}}
- if _,err:=NewDashboardRouter(pool,"short",assets);err==nil{t.Fatal("accepted short token")}
- r,err:=NewDashboardRouter(pool,"test-token-at-least-thirty-two-characters",assets)
+ for _,token:=range []string{"","1234567"}{
+  if _,err:=NewDashboardRouter(pool,token,assets);err==nil{t.Fatal("accepted short token")}
+ }
+ for _,token:=range []string{"12345678","123456789012","test-token-at-least-thirty-two-characters"}{
+  if _,err:=NewDashboardRouter(pool,token,assets);err!=nil{t.Fatalf("rejected token length %d: %v",len(token),err)}
+ }
+ r,err:=NewDashboardRouter(pool,"12345678",assets)
  if err!=nil{t.Fatal(err)}
  for _,url:=range []string{"/api/version","/api/overview","/api/accounts","/api/chats","/api/tasks","/api/archive","/api/storage"}{
   req:=httptest.NewRequest(http.MethodGet,url,nil)
@@ -29,7 +34,7 @@ func TestDashboardAuthentication(t *testing.T){
 func TestVersionAuthentication(t *testing.T){
  pool,err:=pgxpool.New(context.Background(),"postgres://unused:unused@127.0.0.1:1/unused")
  if err!=nil{t.Fatal(err)};defer pool.Close()
- const token="test-token-at-least-thirty-two-characters"
+ const token="12345678"
  r,err:=NewDashboardRouter(pool,token,fstest.MapFS{"index.html":&fstest.MapFile{Data:[]byte("dashboard")}})
  if err!=nil{t.Fatal(err)}
  req:=httptest.NewRequest(http.MethodGet,"/api/version",nil);req.Header.Set("Authorization","Bearer "+token)
