@@ -5,6 +5,7 @@ import (
  "net/http"
  "net/http/httptest"
  "os"
+ "path/filepath"
  "strings"
  "strconv"
  "testing"
@@ -21,7 +22,8 @@ func TestBackupStopAndRetryDatabase(t *testing.T){
  if url==""{t.Skip("disposable integration database not configured")}
  ctx,cancel:=context.WithTimeout(context.Background(),time.Minute);defer cancel()
  pool,err:=pgxpool.New(ctx,url);if err!=nil{t.Fatal(err)};defer pool.Close()
- e:=&backup.Engine{Pool:pool}
+ root:=t.TempDir();if err=os.Chmod(root,0700);err!=nil{t.Fatal(err)}
+ e:=&backup.Engine{Pool:pool,Root:root}
  e.Jobs,err=queue.New(pool,e.Handlers());if err!=nil{t.Fatal(err)}
  var account,chat,remote,media,message,job int64
  if err=pool.QueryRow(ctx,"INSERT INTO telegram_accounts(api_id,api_hash_ciphertext,enabled) VALUES(123,decode('','hex'),true) RETURNING id").Scan(&account);err!=nil{t.Fatal(err)}
@@ -46,12 +48,19 @@ func TestBackupStopAndRetryDatabase(t *testing.T){
  }
  chatPath:="/chats/"+strconv.FormatInt(chat,10)
  taskPath:="/tasks/"+strconv.FormatInt(media,10)
+ part:=filepath.Join(root,strconv.FormatInt(media,10)+".resume.part")
+ if err=os.WriteFile(part,[]byte("abc"),0600);err!=nil{t.Fatal(err)}
+ post(taskPath+"/discard-partial",`{"confirm":true}`,409)
  post(chatPath+"/stop","",200)
  var stopped,cancelled,enabled bool
  var jobState string
  if err=pool.QueryRow(ctx,"SELECT stopped_at IS NOT NULL,enabled FROM backup_policies WHERE chat_id=$1",chat).Scan(&stopped,&enabled);err!=nil||!stopped||enabled{t.Fatalf("stop state: %v %v %v",stopped,enabled,err)}
  if err=pool.QueryRow(ctx,"SELECT cancelled_at IS NOT NULL FROM media_files WHERE id=$1",media).Scan(&cancelled);err!=nil||!cancelled{t.Fatalf("media cancellation: %v %v",cancelled,err)}
  if err=pool.QueryRow(ctx,"SELECT state::text FROM river_job WHERE id=$1",job).Scan(&jobState);err!=nil||jobState!="cancelled"{t.Fatalf("job cancellation: %s %v",jobState,err)}
+ post(taskPath+"/discard-partial",`{"confirm":false}`,400)
+ post(taskPath+"/discard-partial",`{"confirm":true}`,200)
+ if _,err=os.Stat(part);!os.IsNotExist(err){t.Fatalf("partial still exists: %v",err)}
+ post(taskPath+"/discard-partial",`{"confirm":true}`,200)
  post(taskPath+"/retry","",409)
  post(chatPath+"/backup-state",`{"running":true}`,200)
  if err=pool.QueryRow(ctx,"SELECT cancelled_at IS NOT NULL FROM media_files WHERE id=$1",media).Scan(&cancelled);err!=nil||!cancelled{t.Fatalf("restart revived cancelled media: %v %v",cancelled,err)}
