@@ -40,7 +40,7 @@ docker compose up -d --no-build
 docker compose ps
 ```
 
-CI 对 linux/amd64 和 linux/arm64 分别构建并验证实际镜像。PR、合并 main、推送代码只执行验证，不发布镜像；推送 Git 标签也不触发发布。仅仓库所有者显式手动触发 CI（选择 main，勾选 publish）且所有检查通过后，才会发布 latest 与完整 sha 标签。可选 version 输入 vX.Y.Z，同时发布对应版本镜像标签。其他分支、Git 标签和普通手动验证不发布。发布前检查 main 未变化。可设置 TGB_IMAGE 为指定标签或 digest 以固定版本。发布失败时不应假定最新镜像已可用。
+CI 对 linux/amd64 和 linux/arm64 分别构建并验证实际镜像。PR、合并 main、推送代码仅运行 security 和 browser，不运行耗时的双架构 verify，也不发布镜像；推送 Git 标签不触发发布。仅仓库所有者显式手动触发 CI（选择 main，勾选 publish）且所有检查通过后，才会发布 latest 与完整 sha 标签。可选 version 输入 vX.Y.Z，同时发布对应版本镜像标签。其他分支、Git 标签和未勾选 publish 的普通手动验证不会执行 verify 或发布镜像。发布前检查 main 未变化。可设置 TGB_IMAGE 为指定标签或 digest 以固定版本。发布失败时不应假定最新镜像已可用。
 
 手动发布（使用仓库所有者的 GitHub CLI 登录）：
 
@@ -66,7 +66,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --no-buil
 - [安装、限制和验证状态](docs/operations.md)
 - [Telegram 独立联调工具](docs/telegram-probe.md)
 
-Go 1.27.4 / Node 22；CI 执行前端构建、Go build/vet/race、数据库迁移、模拟备份集成、Docker 和全新 Compose 启动检查。依赖锁文件已入库；完整自动化测试、安全扫描和容器部署检查由 CI 执行。前端 CI 使用 Chromium/WebKit 设备模拟检查 320px 小屏、iPhone、Android、iPad 与桌面布局、表单、导航、主题及横向溢出；通过后才允许发布镜像。浏览器测试使用模拟接口，不代替真实设备或真实服务验收，实际服务验收需使用授权测试账号。
+Go 1.27.4 / Node 22；正式发布时 CI 的 verify 执行前端构建、Go build/vet/race、数据库迁移、模拟备份集成、Docker 和全新 Compose 启动检查。日常 PR 和 main 推送仍执行安全及浏览器测试，完整编译、竞态与容器集成测试请在本地执行或在发布时验证。依赖锁文件已入库；完整自动化测试、安全扫描和容器部署检查由 CI 执行。前端 CI 使用 Chromium/WebKit 设备模拟检查 320px 小屏、iPhone、Android、iPad 与桌面布局、表单、导航、主题及横向溢出；通过后才允许发布镜像。浏览器测试使用模拟接口，不代替真实设备或真实服务验收，实际服务验收需使用授权测试账号。
 
 ```sh
 (cd web && npm ci && npm run build)
@@ -79,7 +79,7 @@ go test -race ./...
 
 ### 更新依赖
 
-更新 Go 依赖后执行 `go mod tidy`，更新前端依赖后在 `web` 中执行 `npm install --package-lock-only --ignore-scripts`。将依赖声明与对应锁文件放入同一个 PR，复核后再运行完整 CI。依赖锁生成工作流仅提供只读构建产物，不再自动写入分支。不要为了通过测试关闭漏洞扫描或手工伪造校验值。
+更新 Go 依赖后执行 `go mod tidy`，更新前端依赖后在 `web` 中执行 `npm install --package-lock-only --ignore-scripts`。将依赖声明与对应锁文件放入同一个 PR，复核并执行本地测试；完整 CI 在明确发布时运行。依赖锁生成工作流仅提供只读构建产物，不再自动写入分支。不要为了通过测试关闭漏洞扫描或手工伪造校验值。
 
 ## 版本管理
 
