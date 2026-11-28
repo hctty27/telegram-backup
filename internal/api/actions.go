@@ -125,6 +125,34 @@ func(a *Actions)Routes(r chi.Router){
   if _,err=tx.Exec(r.Context(),"INSERT INTO sync_checkpoints(chat_id) VALUES($1) ON CONFLICT(chat_id) DO UPDATE SET next_scan_at=now()",id);err!=nil{fail(w);return}
   if tx.Commit(r.Context())!=nil{fail(w);return};reply(w,map[string]bool{"ok":true})
  })
+ // State changes never apply unsaved settings.
+ r.Post("/chats/{id}/backup-state",func(w http.ResponseWriter,r *http.Request){
+  id,err:=idParam(r)
+  var req struct{Running *bool `json:"running"`}
+  if err!=nil||decode(w,r,&req)!=nil||req.Running==nil{fail(w);return}
+  ctx:=r.Context()
+  tx,err:=a.Pool.Begin(ctx);if err!=nil{fail(w);return};defer tx.Rollback(ctx)
+  var locked int64
+  if err=tx.QueryRow(ctx,"SELECT id FROM telegram_chats WHERE id=$1 FOR UPDATE",id).Scan(&locked);err!=nil{fail(w);return}
+  tag,err:=tx.Exec(ctx,`UPDATE backup_policies p SET enabled=$2,download_enabled=$2,upload_enabled=$2
+   WHERE p.chat_id=$1 AND (NOT $2 OR EXISTS(SELECT 1 FROM telegram_chats c
+   JOIN telegram_accounts a ON a.id=c.account_id JOIN storage_remotes s ON s.id=p.remote_id
+   WHERE c.id=p.chat_id AND a.enabled AND s.enabled))`,id,*req.Running)
+  if err!=nil||tag.RowsAffected()!=1{fail(w);return}
+  if _,err=tx.Exec(ctx,"UPDATE telegram_chats SET enabled=$2 WHERE id=$1",id,*req.Running);err!=nil{fail(w);return}
+  if *req.Running{
+   if _,err=tx.Exec(ctx,"INSERT INTO sync_checkpoints(chat_id) VALUES($1) ON CONFLICT(chat_id) DO UPDATE SET next_scan_at=now()",id);err!=nil{fail(w);return}
+  }
+  if tx.Commit(ctx)!=nil{fail(w);return};reply(w,map[string]bool{"ok":true})
+ })
+ // Existing policy settings can be edited without restarting a paused group.
+ r.Patch("/chats/{id}/policy",func(w http.ResponseWriter,r *http.Request){
+  id,err:=idParam(r)
+  var req struct{Interval int `json:"scan_interval_seconds"`}
+  if err!=nil||decode(w,r,&req)!=nil||req.Interval<60||req.Interval>86400{fail(w);return}
+  tag,err:=a.Pool.Exec(r.Context(),"UPDATE backup_policies SET scan_interval_seconds=$2 WHERE chat_id=$1",id,req.Interval)
+  if err!=nil||tag.RowsAffected()!=1{fail(w);return};reply(w,map[string]bool{"ok":true})
+ })
  r.Get("/chats/{id}/queue",func(w http.ResponseWriter,r *http.Request){
   id,err:=idParam(r);if err!=nil{fail(w);return}
   ctx,cancel:=context.WithTimeout(r.Context(),5*time.Second);defer cancel()
