@@ -155,6 +155,8 @@ func TestDurablePipeline(t *testing.T){
   if err=e.Sync(ctx,queue.SyncArgs{ChatID:scopedChat});err!=nil{t.Fatal(err)}
   var n int;var got int64
   if err=pool.QueryRow(ctx,"SELECT count(*),coalesce(min(m.telegram_message_id),0) FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=$1",scopedChat).Scan(&n,&got);err!=nil||n!=1||got!=tc.want{t.Fatalf("scope %s count=%d id=%d err=%v",tc.kind,n,got,err)}
+  var liveSource bool
+  if err=pool.QueryRow(ctx,"SELECT f.discovered_live FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=$1",scopedChat).Scan(&liveSource);err!=nil||liveSource!=(tc.kind=="new"){t.Fatalf("discovery source %s: %v %v",tc.kind,liveSource,err)}
   if tc.kind=="history"{
    var complete bool
    if err=pool.QueryRow(ctx,"SELECT history_complete FROM sync_checkpoints WHERE chat_id=$1",scopedChat).Scan(&complete);err!=nil||!complete{t.Fatalf("historical scan incomplete: %v %v",complete,err)}
