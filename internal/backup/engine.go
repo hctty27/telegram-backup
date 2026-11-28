@@ -23,6 +23,8 @@ import(
  "github.com/riverqueue/river"
 )
 
+const SchedulerInterval=15*time.Second
+
 type TelegramSource interface{
  ReadPage(context.Context,int64,tg.InputPeerClass,int,int)(tgservice.Page,error)
  Fetch(context.Context,int64,tg.InputPeerClass,int,string,int64,int64,io.Writer)error
@@ -72,7 +74,7 @@ func(e *Engine)Schedule(ctx context.Context)error{
  for _,id:=range ids{
   if _,err=tx.Exec(ctx,"UPDATE sync_checkpoints SET next_scan_at=now()+interval '5 minutes' WHERE chat_id=$1",id);err!=nil{return err}
   // Repeated periodic scans must not be deduplicated against completed jobs.
-  if _,err=e.Jobs.InsertTx(ctx,tx,queue.SyncArgs{ChatID:id},&river.InsertOpts{Queue:"telegram_sync",MaxAttempts:10});err!=nil{return err}
+  if _,err=e.Jobs.InsertTx(ctx,tx,queue.SyncArgs{ChatID:id},&river.InsertOpts{Queue:"telegram_sync",MaxAttempts:queue.MaxAttempts});err!=nil{return err}
  }
  return tx.Commit(ctx)
 }
