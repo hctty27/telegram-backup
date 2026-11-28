@@ -13,7 +13,7 @@ const remote={id:"4",name:"drive",kind:"drive",enabled:true};
 const disk={staged_bytes:1024,free_bytes:10737418240,quota_bytes:10737418240,reserve_bytes:5368709120,promised_bytes:1024,available_bytes:5368709120};
 const overview={accounts:1,chats:1,completed:1200,active:1,failed:1,staged_bytes:1024,verified_bytes:1234567890123};
 const version={service:"telegram-backup",version:"main-123456789abc",commit:"123456789abcdef0123456789abcdef012345678",build_time:"2026-11-28T00:00:00Z",go_version:"go1.27.4",platform:"linux/amd64"};
-const settings={workers_enabled:true,cache_bytes:10737418240,reserve_bytes:5368709120,download_workers:2,upload_workers:2,scan_workers:1,cleanup_workers:1,scheduler_interval_seconds:15,max_attempts:10,history_high_water:500,history_low_water:200,cleanup_verified_only:true};
+const settings={workers_enabled:true,cache_bytes:10737418240,reserve_bytes:5368709120,download_workers:2,upload_workers:2,scan_workers:1,cleanup_workers:1,scheduler_interval_seconds:15,max_attempts:10,history_high_water:500,history_low_water:200,download_window:8,chat_download_window:4,history_priority_age_seconds:300,cleanup_verified_only:true};
 const fixtures={version,overview,settings,accounts:[account],chats:[group],tasks:[task],archive:[{...task,state:"completed"}],storage:[remote],capabilities:{workers_enabled:true,google_oauth:true}};
 const cases=[
  ["compact 320px",chromium,{viewport:{width:320,height:720},isMobile:true,hasTouch:true}],
@@ -34,6 +34,7 @@ for(const [label,type,options] of cases){
  const errors=[];
  page.on("pageerror",error=>errors.push(error.message));
  let postAccount=false;
+ let runtimeSettings={...settings};
  let chatPolicy={...group,backup_mode:"all",media_mask:31};
  let freshPolicy={id:"6",title:"scope test",peer_kind:"channel",enabled:false,remote_id:null};
  let deferredTask={...task,id:"5",filename:"queued-test.mp4",state:"discovered",queue_state:null};
@@ -117,6 +118,10 @@ for(const [label,type,options] of cases){
    const data=req.postDataJSON();assert.deepEqual(Object.keys(data),["scan_interval_seconds"]);
    chatPolicy={...chatPolicy,scan_interval_seconds:data.scan_interval_seconds};return route.fulfill({json:{ok:true}});
   }
+  if(name==="settings/admission"&&req.method()==="PUT"){
+   const data=req.postDataJSON();assert.deepEqual(data,{download_window:12,chat_download_window:6,history_priority_age_seconds:120});runtimeSettings={...runtimeSettings,...data};return route.fulfill({json:data});
+  }
+  if(name==="settings")return route.fulfill({json:runtimeSettings});
   if(name in fixtures)return route.fulfill({json:fixtures[name]});
   return route.fulfill({status:404,body:"not found"});
  });
@@ -160,6 +165,14 @@ for(const [label,type,options] of cases){
     await page.getByRole("heading",{name:"传输与调度",exact:true}).waitFor();
     await page.getByRole("heading",{name:"磁盘保护",exact:true}).waitFor();
     await page.getByText("10.0 GiB",{exact:true}).waitFor();
+    await page.getByLabel("全局下载窗口",{exact:true}).fill("12");
+    await page.getByLabel("单群组下载窗口",{exact:true}).fill("13");
+    assert.equal(await page.getByRole("button",{name:"保存调度设置",exact:true}).isDisabled(),true);
+    await page.getByLabel("单群组下载窗口",{exact:true}).fill("6");
+    await page.getByLabel("历史提权等待（秒）",{exact:true}).fill("120");
+    await page.getByRole("button",{name:"保存调度设置",exact:true}).click();
+    await page.getByText("调度设置已保存，下一轮调度生效",{exact:true}).waitFor();
+    await page.getByText("12 个",{exact:true}).waitFor();
     await noOverflow(page,label+" settings");
     continue;
    }
