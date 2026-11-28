@@ -1,6 +1,7 @@
 name: telegram-backup
 services:
   postgres:
+    container_name: telegram-backup-postgres
     image: postgres:18
     restart: unless-stopped
     environment:
@@ -15,6 +16,7 @@ services:
       timeout: 3s
       retries: 20
   migrate:
+    container_name: telegram-backup-migrate
     image: ${TGB_IMAGE:-ghcr.io/hctty27/telegram-backup:latest}
     command: ["migrate"]
     environment:
@@ -24,6 +26,7 @@ services:
         condition: service_healthy
     restart: "no"
   app:
+    container_name: telegram-backup
     image: ${TGB_IMAGE:-ghcr.io/hctty27/telegram-backup:latest}
     environment:
       TGB_DATABASE_URL: postgres://telegram_backup:${TGB_DB_PASSWORD}@postgres:5432/telegram_backup?sslmode=disable
@@ -36,7 +39,7 @@ services:
       TGB_MIN_FREE_GIB: ${TGB_MIN_FREE_GIB:-5}
       TGB_GOOGLE_REDIRECT_URI: ${TGB_GOOGLE_REDIRECT_URI:-}
     ports:
-      - "${TGB_BIND_ADDR:-0.0.0.0}:${TGB_PORT:-8080}:8080"
+      - "${TGB_BIND_ADDR:-0.0.0.0}:${TGB_PORT:-8080}:80"
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -50,6 +53,9 @@ services:
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
+    # Keep the application non-root without granting extra capabilities.
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: '80'
     volumes:
       - app_data:/var/lib/telegram-backup
 volumes:

@@ -2,7 +2,7 @@
 
 ## 配置
 
-首次安装按 [README](../README.md) 生成独立密钥。不要覆盖已存在的 .env 或删除生产数据卷。默认宿主机地址 0.0.0.0:8080，单应用实例。
+首次安装按 [README](../README.md) 生成独立密钥。不要覆盖已存在的 .env 或删除生产数据卷。默认宿主机地址 0.0.0.0:8080，容器内 HTTP 端口 80，单应用实例。应用、数据库、迁移容器分别固定命名为 telegram-backup、telegram-backup-postgres、telegram-backup-migrate；Compose 服务仍为 app、postgres、migrate，卷名不变。固定容器名不支持同一宿主机并行部署多个实例。应用继续以非 root 用户运行，容器网络命名空间的非特权端口起点设为 80，不增加 Linux capabilities。
 
 - TGB_IMAGE：应用与迁移容器共用的镜像，默认 ghcr.io/hctty27/telegram-backup:latest；可用固定 tag 或 digest。
 - TGB_BIND_ADDR：宿主机监听地址（默认 0.0.0.0，可设为 127.0.0.1 限制本机访问）。
