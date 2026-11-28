@@ -140,6 +140,7 @@ func(a *Actions)Routes(r chi.Router){
   if existing!=0&&existing!=remote{http.Error(w,"destination is immutable for an existing backup policy",409);return}
   if existing!=0&&req.Mode!=""&&req.Mode!=existingMode{http.Error(w,"backup scope is immutable for an existing policy",409);return}
   if existing==0&&(req.Mode=="new"||req.Mode=="history")&&boundary==nil{http.Error(w,"backup boundary unavailable",409);return}
+  if existing==0&&(req.Mode=="new"||req.Mode=="history")&&!req.Enabled{http.Error(w,"scoped backup must be started at creation",409);return}
   // Existing policies retain their immutable scope on legacy PUT requests.
   mode:=req.Mode;if mode==""{mode="all"}
   if existing!=0{mode="all";boundary=nil}
@@ -225,7 +226,7 @@ func(a *Actions)Routes(r chi.Router){
  r.Post("/chats/{id}/sync",func(w http.ResponseWriter,r *http.Request){
   id,err:=idParam(r);if err!=nil{fail(w);return}
   tag,err:=a.Pool.Exec(r.Context(),`UPDATE sync_checkpoints s SET next_scan_at=now() FROM backup_policies p
-   WHERE s.chat_id=$1 AND p.chat_id=s.chat_id AND p.enabled`,id)
+   WHERE s.chat_id=$1 AND p.chat_id=s.chat_id AND p.enabled AND (p.backup_mode<>'history' OR NOT s.history_complete)`,id)
   if err!=nil||tag.RowsAffected()!=1{fail(w);return};reply(w,map[string]bool{"ok":true})
  })
  // Persist cancellation and signal active River transfers in the same transaction.
