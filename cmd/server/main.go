@@ -5,6 +5,7 @@ import (
  "errors"
  "encoding/json"
  "log/slog"
+ "net"
  "net/http"
  "os"
  "os/signal"
@@ -33,15 +34,26 @@ func main(){
  }
  if len(os.Args)==2&&os.Args[1]=="-healthcheck"{
   c:=&http.Client{Timeout:3*time.Second}
-  resp,err:=c.Get("http://127.0.0.1:8080/api/ready")
+  url,err:=healthcheckURL(httpAddress());if err!=nil{os.Exit(1)}
+  resp,err:=c.Get(url)
   if err!=nil{os.Exit(1)}
   resp.Body.Close();if resp.StatusCode!=http.StatusNoContent{os.Exit(1)};return
  }
  if err:=run();err!=nil{slog.Error("server stopped","type","configuration or runtime failure");os.Exit(1)}
 }
+// Native development retains its unprivileged loopback default. The image
+// sets TGB_HTTP_ADDR to 0.0.0.0:80; health checks follow the same address.
+func httpAddress()string{
+ if addr:=os.Getenv("TGB_HTTP_ADDR");addr!=""{return addr};return "127.0.0.1:8080"
+}
+func healthcheckURL(addr string)(string,error){
+ host,port,err:=net.SplitHostPort(addr);if err!=nil{return "",err}
+ if host==""||host=="0.0.0.0"{host="127.0.0.1"}else if host=="::"{host="::1"}
+ return "http://"+net.JoinHostPort(host,port)+"/api/ready",nil
+}
 func run()error{
  ctx,stop:=signal.NotifyContext(context.Background(),os.Interrupt,syscall.SIGTERM);defer stop()
- addr:=os.Getenv("TGB_HTTP_ADDR");if addr==""{addr="127.0.0.1:8080"}
+ addr:=httpAddress()
  var handler http.Handler
  if os.Getenv("TGB_DATABASE_URL")==""{slog.Error("TGB_DATABASE_URL is required");return errors.New("database required")}
  if url:=os.Getenv("TGB_DATABASE_URL");url!=""{
