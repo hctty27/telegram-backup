@@ -34,6 +34,7 @@ for(const [label,type,options] of cases){
  page.on("pageerror",error=>errors.push(error.message));
  let postAccount=false;
  let chatPolicy={...group};
+ let deferredTask={...task,id:"5",filename:"queued-test.mp4",state:"discovered",queue_state:null};
  let signedIn=false;
  let loginState={state:"idle"};
  let codeTries=0;
@@ -82,6 +83,9 @@ for(const [label,type,options] of cases){
    postAccount=data.name==="Test account"&&data.api_id===123&&data.api_hash.length===32;
    return route.fulfill({json:{id:"1"}});
   }
+  if(name==="tasks")return route.fulfill({json:[task,deferredTask]});
+  if(name==="tasks/5/cancel"&&req.method()==="POST"){deferredTask={...deferredTask,state:"cancelled"};return route.fulfill({json:{ok:true}});}
+  if(name==="tasks/5/retry"&&req.method()==="POST"){deferredTask={...deferredTask,state:"discovered"};return route.fulfill({json:{ok:true}});}
   if(name==="chats")return route.fulfill({json:[chatPolicy]});
   if(name==="chats/2/queue")return route.fulfill({json:{}});
   if(name==="chats/2/backup-state"&&req.method()==="POST"){
@@ -137,6 +141,15 @@ for(const [label,type,options] of cases){
     await page.getByTestId("mobile-records").waitFor({state:"visible"});
    }else await page.locator("table").waitFor({state:"visible"});
    await noOverflow(page,label+" "+name);
+   if(name==="任务中心"){
+    await page.getByLabel("选择待取消任务").selectOption("5");
+    await page.getByRole("button",{name:"取消任务",exact:true}).click();
+    await page.getByText("已取消，保留本地与云端文件",{exact:true}).waitFor();
+    await page.getByLabel("选择失败任务").selectOption("5");
+    await page.getByRole("button",{name:"重试",exact:true}).click();
+    await page.getByText("已重新入队",{exact:true}).waitFor();
+    await noOverflow(page,label+" task cancellation");
+   }
    if(name==="群组管理"){
     await page.getByLabel("群组",{exact:true}).selectOption("2");
     await page.getByText("备份状态：已启用",{exact:true}).waitFor();
