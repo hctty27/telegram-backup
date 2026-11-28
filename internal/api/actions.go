@@ -43,10 +43,17 @@ func idParam(r *http.Request)(int64,error){id,err:=strconv.ParseInt(chi.URLParam
 func(a *Actions)Routes(r chi.Router){
  if a.OAuth!=nil{r.Post("/storage/oauth/start",a.OAuth.start)}
  r.Get("/settings",func(w http.ResponseWriter,r *http.Request){
+  settings,err:=backup.LoadAdmissionSettings(r.Context(),a.Pool);if err!=nil{http.Error(w,"settings unavailable",503);return}
   reply(w,map[string]any{"workers_enabled":true,"cache_bytes":a.CacheBytes,"reserve_bytes":a.ReserveBytes,
    "download_workers":queue.DownloadWorkers,"upload_workers":queue.UploadWorkers,"scan_workers":queue.SyncWorkers,"cleanup_workers":queue.CleanupWorkers,
    "scheduler_interval_seconds":int(backup.SchedulerInterval/time.Second),"max_attempts":queue.MaxAttempts,
-   "history_high_water":backup.HistoryHighWater,"history_low_water":backup.HistoryLowWater,"download_window":backup.DownloadWindow,"chat_download_window":backup.ChatDownloadWindow,"history_priority_age_seconds":backup.HistoryPriorityAgeSeconds,"cleanup_verified_only":true})
+   "history_high_water":backup.HistoryHighWater,"history_low_water":backup.HistoryLowWater,"download_window":settings.DownloadWindow,"chat_download_window":settings.ChatDownloadWindow,"history_priority_age_seconds":settings.HistoryPriorityAgeSeconds,"cleanup_verified_only":true})
+ })
+ r.Put("/settings/admission",func(w http.ResponseWriter,r *http.Request){
+  var req backup.AdmissionSettings
+  if decode(w,r,&req)!=nil||req.Validate()!=nil{http.Error(w,"invalid admission settings",400);return}
+  if err:=backup.SaveAdmissionSettings(r.Context(),a.Pool,req);err!=nil{http.Error(w,"settings unavailable",503);return}
+  reply(w,req)
  })
  r.Get("/monitor",func(w http.ResponseWriter,r *http.Request){reply(w,a.snapshot())})
  r.Get("/monitor/events",a.stream(make(chan struct{},8)))
