@@ -106,7 +106,7 @@ func run()error{
    residents:=telegram.NewResidents(residentCtx,service,engine.IngestLive)
    service.Residents=residents
    defer func(){cancelResidents();residents.Wait()}()
-   actions:=&api.Actions{Pool:pool,Telegram:service,Login:login,Engine:engine,Managed:cloud}
+   actions:=&api.Actions{Pool:pool,Telegram:service,Login:login,Engine:engine,Managed:cloud,CacheBytes:quotaBytes,ReserveBytes:reserveBytes}
    if redirect:=os.Getenv("TGB_GOOGLE_REDIRECT_URI");redirect!=""{
     actions.OAuth,err=api.NewDriveOAuth(cloud,redirect);if err!=nil{return err}
    }
@@ -120,7 +120,7 @@ func run()error{
    defer func(){cancelScheduler();<-schedulerDone}()
    go func(){
     defer close(schedulerDone)
-    ticker:=time.NewTicker(15*time.Second);defer ticker.Stop()
+    ticker:=time.NewTicker(backup.SchedulerInterval);defer ticker.Stop()
     for{
      if err:=residents.Reconcile(schedulerCtx);err!=nil&&residentCtx.Err()==nil{slog.Warn("Telegram connection reconciliation failed")}
      if err:=engine.Schedule(schedulerCtx);err!=nil&&ctx.Err()==nil{slog.Warn("backup scheduling failed","type","database or queue error")}
