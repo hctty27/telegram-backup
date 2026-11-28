@@ -19,7 +19,7 @@ async function request<T>(path:string,method="GET",body?:unknown):Promise<T>{
  return r.json()
 }
 export function useCapabilities(){
- return useQuery({queryKey:["capabilities"],queryFn:()=>request<{workers_enabled:boolean;google_oauth?:boolean}>(token,"capabilities"),retry:false})
+ return useQuery({queryKey:["capabilities"],queryFn:()=>request<{workers_enabled:boolean;google_oauth?:boolean}>("capabilities"),retry:false})
 }
 
 export function AdminControls({page,rows}:{page:string;rows:Row[]}){

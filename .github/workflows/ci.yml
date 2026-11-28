@@ -108,6 +108,11 @@ jobs:
             sleep 1
           done
           curl -fsS -b /tmp/tgb-cookie "$base/auth/session"
+          # Expire a second independent session in PostgreSQL and check server-side expiry.
+          curl -fsS -c /tmp/tgb-expired-cookie -X POST -H 'X-TGB-Request: 1' -H "Authorization: Bearer $TGB_ADMIN_TOKEN" "$base/auth/login"
+          PGPASSWORD=ci-only-password psql -h 127.0.0.1 -U postgres -d telegram_backup_test -v ON_ERROR_STOP=1 -c 'UPDATE admin_sessions SET expires_at=now() - interval '\''1 second'\'' WHERE session_hash=(SELECT session_hash FROM admin_sessions ORDER BY expires_at DESC LIMIT 1)'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/tgb-expired-cookie "$base/auth/session")" = 401
+          rm -f /tmp/tgb-expired-cookie
           curl -fsS -b /tmp/tgb-cookie -X POST -H 'X-TGB-Request: 1' "$base/auth/logout"
           test "$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/tgb-cookie "$base/auth/session")" = 401
           rm -f /tmp/tgb-cookie

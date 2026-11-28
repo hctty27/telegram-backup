@@ -19,7 +19,7 @@ const columns:Record<Exclude<Page,"overview">,[string,string][]>={accounts:[["id
 function bytes(n:number){if(!Number.isFinite(n)||n<0)return "—";if(n===0)return "0 B";const unit=["B","KiB","MiB","GiB","TiB"];const i=Math.min(4,Math.floor(Math.log(n)/Math.log(1024)));return (n/1024**i).toFixed(i?1:0)+" "+unit[i]}
 async function load<T,>(page:Page|"version",signal:AbortSignal):Promise<T>{
  const res=await apiFetch(page,{signal})
- if(!res.ok)throw new Error(res.status===401?"管理令牌无效":"接口暂不可用（"+res.status+"）")
+ if(!res.ok)throw new Error(res.status===401?"登录已过期":"接口暂不可用（"+res.status+"）")
  return res.json()
 }
 function value(key:string,v:Row[string]){if(v===null||v===undefined)return "—";if(key.endsWith("_bytes"))return bytes(Number(v));if(key.endsWith("_at"))return new Date(String(v)).toLocaleString();if(typeof v==="boolean")return v?"已启用":"未启用";return String(v)}

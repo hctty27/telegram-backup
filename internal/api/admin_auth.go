@@ -87,21 +87,22 @@ func (a *adminAuth) require(next http.Handler) http.Handler {
  })
 }
 
-// Bound incorrect-token attempts globally without trusting proxy IP headers.
-// Valid high-entropy credentials remain usable even when invalid attempts are throttled.
-func (a *adminAuth) rejectLogin(w http.ResponseWriter) {
+// Bound login attempts globally without trusting proxy-supplied IP headers.
+// One self-hosted instance shares this limit across browsers.
+func (a *adminAuth) allowLogin(w http.ResponseWriter) bool {
  a.mu.Lock()
  defer a.mu.Unlock()
  now:=time.Now()
  if now.Sub(a.window)>=time.Minute{a.window=now;a.failures=0}
- if a.failures>=10{w.Header().Set("Retry-After","60");http.Error(w,"too many login attempts",429);return}
+ if a.failures>=10{w.Header().Set("Retry-After","60");http.Error(w,"too many login attempts",429);return false}
  a.failures++
- http.Error(w,"unauthorized",401)
+ return true
 }
 func (a *adminAuth) login(w http.ResponseWriter,r *http.Request) {
  w.Header().Set("Cache-Control","no-store")
  if !browserMutation(r){http.Error(w,"forbidden",403);return}
- if !a.bearer(r){a.rejectLogin(w);return}
+ if !a.allowLogin(w){return}
+ if !a.bearer(r){http.Error(w,"unauthorized",401);return}
  var raw [32]byte
  if _,err:=rand.Read(raw[:]);err!=nil{http.Error(w,"session generation failed",500);return}
  digest:=sha256.Sum256(raw[:])

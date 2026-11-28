@@ -29,5 +29,5 @@ func TestAdminCookieAndCSRF(t *testing.T) {
  if browserMutation(r){t.Fatal("cross-site accepted")}
  r.Header.Set("Sec-Fetch-Site","same-origin")
  if !browserMutation(r){t.Fatal("same-origin rejected")}
- for i:=0;i<11;i++{w=httptest.NewRecorder();a.rejectLogin(w);if i==10&&w.Code!=429{t.Fatal("missing login rate limit")}}
+ for i:=0;i<11;i++{w=httptest.NewRecorder();allowed:=a.allowLogin(w);if i<10&&!allowed{t.Fatal("early rate limit")};if i==10&&(allowed||w.Code!=429){t.Fatal("missing login rate limit")}}
 }
