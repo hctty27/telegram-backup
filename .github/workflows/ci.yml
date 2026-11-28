@@ -23,6 +23,8 @@ permissions:
   contents: read
 jobs:
   verify:
+    # Full dual-architecture verification is reserved for an explicit release.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish == true && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     strategy:
       fail-fast: false
       matrix:

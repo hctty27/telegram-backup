@@ -24,7 +24,7 @@
 
 ## 验收
 
-自动化验证覆盖前端构建、Go 编译/Vet/Race、依赖安全扫描、数据库迁移、模拟备份、真实本地 rclone 防覆盖回归及 Docker Compose 空库启动。参见 [Actions](https://github.com/hctty27/telegram-backup/actions)。
+正式发布的完整自动化验证覆盖前端构建、Go 编译/Vet/Race、依赖安全扫描、数据库迁移、模拟备份、真实本地 rclone 防覆盖回归及 Docker Compose 空库启动。日常 PR 和 main 推送仅运行 security、browser；双架构 verify 仅在仓库所有者从 main 手动勾选 publish 时执行，所有检查通过后才发布镜像。参见 [Actions](https://github.com/hctty27/telegram-backup/actions)。
 
 真实服务联调由有权限的操作员完成：独立测试账号及群组，完成 QR/2FA，配置专用 Drive 文件夹，测试历史扫描、新图片/视频、断线恢复、下载中断重启、文件内容校验、本地自动清理、磁盘压力暂停和失败任务重试。真实 Telegram/Drive 联调尚未完成。
 
