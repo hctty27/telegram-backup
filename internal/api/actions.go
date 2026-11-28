@@ -295,11 +295,7 @@ func(a *Actions)Routes(r chi.Router){
   if err=tx.QueryRow(r.Context(),"SELECT state,cancelled_at IS NOT NULL,download_enqueued FROM media_files WHERE id=$1 FOR UPDATE",id).Scan(&state,&cancelled,&enqueued);err!=nil||state=="completed"||state=="blocked"{fail(w);return}
   // Prevent retry of an earlier discarded job while a newer stage or
   // retry is already active. The media lock serializes stage handoffs.
-  var active bool
-  if err=tx.QueryRow(r.Context(),`SELECT EXISTS(SELECT 1 FROM river_job j
-   WHERE j.state IN ('available','pending','running','retryable','scheduled')
-   AND ((j.kind IN ('media_download','media_cleanup') AND j.args->>'media_id'=$1::bigint::text)
-   OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id'))))`,id).Scan(&active);err!=nil{fail(w);return}
+  active,err:=activeMediaJob(r.Context(),tx,id);if err!=nil{fail(w);return}
   if active{http.Error(w,"task still active",409);return}
   if cancelled&&!enqueued&&state=="discovered"{
    if _,err=tx.Exec(r.Context(),"UPDATE media_files SET cancelled_at=NULL,updated_at=now() WHERE id=$1",id);err!=nil{fail(w);return}
@@ -330,6 +326,11 @@ func(a *Actions)Routes(r chi.Router){
     if err=queue.EnqueueTx(r.Context(),a.Engine.Jobs,tx,queue.CleanupArgs{MediaID:id});err!=nil{fail(w);return}
    default:http.Error(w,"stage cannot be retried",409);return
    }
+   // River uniqueness can return an old job without inserting new work.
+   // Do not clear durable cancellation or report success unless an active
+   // stage exists after insertion, inside this same transaction.
+   active,err=activeMediaJob(r.Context(),tx,id);if err!=nil{fail(w);return}
+   if !active{http.Error(w,"queue did not admit retry",409);return}
    if _,err=tx.Exec(r.Context(),"UPDATE media_files SET cancelled_at=NULL,updated_at=now() WHERE id=$1",id);err!=nil{fail(w);return}
    if tx.Commit(r.Context())!=nil{fail(w);return};reply(w,map[string]bool{"ok":true});return
   }
@@ -360,4 +361,13 @@ func(a *Actions)cancelMediaJobs(ctx context.Context,tx pgx.Tx,id int64)(bool,err
  for _,jobID:=range ids{if _,err=a.Engine.Jobs.JobCancelTx(ctx,tx,jobID);err!=nil{return false,err}}
  _,err=tx.Exec(ctx,"UPDATE media_files SET cancelled_at=now(),updated_at=now() WHERE id=$1",id)
  return running,err
+}
+
+func activeMediaJob(ctx context.Context,tx pgx.Tx,id int64)(bool,error){
+ var active bool
+ err:=tx.QueryRow(ctx,`SELECT EXISTS(SELECT 1 FROM river_job j
+ WHERE j.state IN ('available','pending','running','retryable','scheduled')
+ AND ((j.kind IN ('media_download','media_cleanup') AND j.args->>'media_id'=$1::bigint::text)
+ OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id'))))`,id).Scan(&active)
+ return active,err
 }
