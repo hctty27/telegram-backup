@@ -181,8 +181,8 @@ jobs:
           test "$(docker inspect -f '{{.Name}}' "$(docker compose ps -aq migrate)")" = /telegram-backup-migrate
           test "$(docker compose port app 80)" = 127.0.0.1:8080
           test "$(docker inspect -f '{{.Config.User}}' telegram-backup)" = 10001:10001
-          test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination \"/var/lib/telegram-backup\"}}{{.Type}}:{{.Source}}{{end}}{{end}}' telegram-backup)" = "bind:$(pwd)/data/app"
-          test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination \"/var/lib/postgresql\"}}{{.Type}}:{{.Source}}{{end}}{{end}}' telegram-backup-postgres)" = "bind:$(pwd)/data/postgres"
+          test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/telegram-backup"}}{{.Type}}:{{.Source}}{{end}}{{end}}' telegram-backup)" = "bind:$(pwd)/data/app"
+          test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql"}}{{.Type}}:{{.Source}}{{end}}{{end}}' telegram-backup-postgres)" = "bind:$(pwd)/data/postgres"
           docker compose exec -T app sh -c 'test -w /var/lib/telegram-backup'
           sudo test -s data/postgres/18/docker/PG_VERSION
           docker compose exec -T app server -healthcheck
