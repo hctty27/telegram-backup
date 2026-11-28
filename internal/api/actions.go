@@ -27,6 +27,7 @@ type Actions struct{
  Managed *storage.Managed
  OAuth *DriveOAuth
  CacheBytes,ReserveBytes int64
+ WorkerLimits queue.WorkerLimits
 }
 func decode(w http.ResponseWriter,r *http.Request,v any)error{
  r.Body=http.MaxBytesReader(w,r.Body,64<<10)
@@ -44,8 +45,9 @@ func(a *Actions)Routes(r chi.Router){
  if a.OAuth!=nil{r.Post("/storage/oauth/start",a.OAuth.start)}
  r.Get("/settings",func(w http.ResponseWriter,r *http.Request){
   settings,err:=backup.LoadAdmissionSettings(r.Context(),a.Pool);if err!=nil{http.Error(w,"settings unavailable",503);return}
+  limits:=a.WorkerLimits;if limits==(queue.WorkerLimits{}){limits=queue.DefaultWorkerLimits()}
   reply(w,map[string]any{"workers_enabled":true,"cache_bytes":a.CacheBytes,"reserve_bytes":a.ReserveBytes,
-   "download_workers":queue.DownloadWorkers,"upload_workers":queue.UploadWorkers,"scan_workers":queue.SyncWorkers,"cleanup_workers":queue.CleanupWorkers,
+   "download_workers":limits.Download,"upload_workers":limits.Upload,"scan_workers":queue.SyncWorkers,"cleanup_workers":queue.CleanupWorkers,
    "scheduler_interval_seconds":int(backup.SchedulerInterval/time.Second),"max_attempts":queue.MaxAttempts,
    "history_high_water":backup.HistoryHighWater,"history_low_water":backup.HistoryLowWater,"download_window":settings.DownloadWindow,"chat_download_window":settings.ChatDownloadWindow,"history_priority_age_seconds":settings.HistoryPriorityAgeSeconds,"cleanup_verified_only":true})
  })
