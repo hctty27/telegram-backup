@@ -1,0 +1,247 @@
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Explicitly publish the verified main image to GHCR'
+        type: boolean
+        default: false
+        required: true
+      version:
+        description: 'Optional stable image tag (vX.Y.Z); leave empty for main commit version'
+        type: string
+        required: false
+        default: ''
+concurrency:
+  # Never share a concurrency group with ordinary CI, including old CI runs.
+  group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish == true && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && 'telegram-backup-release-main' || format('telegram-backup-release-rejected-{0}', github.run_id) }}
+  cancel-in-progress: false
+  queue: max
+permissions:
+  contents: read
+jobs:
+  verify:
+    # Full dual-architecture verification is reserved for an explicit release.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish == true && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-only-password
+          POSTGRES_DB: telegram_backup_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      TGB_DATABASE_URL: postgres://postgres:ci-only-password@127.0.0.1:5432/telegram_backup_test?sslmode=disable
+      TGB_ADMIN_TOKEN: ci-only-test-token-not-for-production-12345
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Frontend install and typecheck/build
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Resolve dependencies
+        run: |
+          go mod tidy -diff
+          go mod verify
+      - name: Compile and vet
+        run: go build ./... && go vet ./...
+      - name: Install actual rclone CLI for integration tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull rclone/rclone:1.76.0
+          cid=$(docker create rclone/rclone:1.76.0)
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          docker cp "$cid:/usr/local/bin/rclone" /tmp/tgb-rclone
+          sudo install -m 0755 /tmp/tgb-rclone /usr/local/bin/rclone
+          rclone version | grep -Fx 'rclone v1.76.0'
+      - name: Unit and race tests
+        env:
+          TGB_REQUIRE_RCLONE_TEST: 'true'
+        run: go test -race ./...
+      - name: PostgreSQL and River migrations
+        run: go run ./cmd/migrate && go run ./cmd/migrate
+      - name: Dashboard API smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          go build -o /tmp/tgb-server ./cmd/server
+          export TGB_ADMIN_COOKIE_SECURE=false
+          /tmp/tgb-server &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/api/ready >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/api/health
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/overview)" = 401
+          curl -fsS -H "Authorization: Bearer $TGB_ADMIN_TOKEN" http://127.0.0.1:8080/api/overview | jq -e '.accounts == 0 and .completed == 0'
+          curl -fsS http://127.0.0.1:8080/ | grep -q 'TelegramBackup'
+          base=http://127.0.0.1:8080/api
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TGB_ADMIN_TOKEN" "$base/auth/login")" = 403
+          curl -fsS -c /tmp/tgb-cookie -X POST -H 'X-TGB-Request: 1' -H "Authorization: Bearer $TGB_ADMIN_TOKEN" "$base/auth/login"
+          grep -q '#HttpOnly_' /tmp/tgb-cookie
+          curl -fsS -b /tmp/tgb-cookie "$base/auth/session"
+          curl -fsS -b /tmp/tgb-cookie "$base/overview" | jq -e '.accounts == 0'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/tgb-cookie -X POST "$base/auth/logout")" = 403
+          kill "$pid"; wait "$pid" || true
+          /tmp/tgb-server &
+          pid=$!
+          for i in $(seq 1 30); do
+            if curl -fsS "$base/ready" >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS -b /tmp/tgb-cookie "$base/auth/session"
+          # Expire a second independent session in PostgreSQL and check server-side expiry.
+          curl -fsS -c /tmp/tgb-expired-cookie -X POST -H 'X-TGB-Request: 1' -H "Authorization: Bearer $TGB_ADMIN_TOKEN" "$base/auth/login"
+          PGPASSWORD=ci-only-password psql -h 127.0.0.1 -U postgres -d telegram_backup_test -v ON_ERROR_STOP=1 -c 'UPDATE admin_sessions SET expires_at=now() - interval '\''1 second'\'' WHERE session_hash=(SELECT session_hash FROM admin_sessions ORDER BY expires_at DESC LIMIT 1)'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/tgb-expired-cookie "$base/auth/session")" = 401
+          rm -f /tmp/tgb-expired-cookie
+          curl -fsS -b /tmp/tgb-cookie -X POST -H 'X-TGB-Request: 1' "$base/auth/logout"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/tgb-cookie "$base/auth/session")" = 401
+          rm -f /tmp/tgb-cookie
+      - name: Durable backup pipeline integration test
+        env:
+          TGB_INTEGRATION_DATABASE_URL: postgres://postgres:ci-only-password@127.0.0.1:5432/telegram_backup_test?sslmode=disable
+        run: go test -race ./internal/backup -run TestDurablePipeline -count=1 -v
+      - name: Save resolved dependency locks for review
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-locks-${{ matrix.arch }}
+          path: |
+            go.mod
+            go.sum
+            web/package-lock.json
+      - name: Build application image
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish == true && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+        run: |
+          set -euo pipefail
+          version="main-${GITHUB_SHA:0:12}"
+          if [[ "$RELEASE_REQUESTED" == true && -n "$RELEASE_VERSION" ]]; then
+            [[ "$RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid stable image version" >&2; exit 1; }
+            version="$RELEASE_VERSION"
+          fi
+          built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          docker build -f Dockerfile -t telegram-backup:ci \
+            --build-arg TGB_VERSION="$version" \
+            --build-arg TGB_COMMIT="$GITHUB_SHA" \
+            --build-arg TGB_BUILD_TIME="$built" \
+            --label org.opencontainers.image.source=https://github.com/hctty27/telegram-backup \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.version="$version" \
+            --label org.opencontainers.image.created="$built" .
+          docker run --rm telegram-backup:ci server --version | jq -e --arg version "$version" --arg sha "$GITHUB_SHA" --arg built "$built" '.version == $version and .commit == $sha and .build_time == $built'
+      - name: Fresh Compose worker startup smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TGB_DB_PASSWORD=$(openssl rand -hex 32)
+          export TGB_ADMIN_TOKEN=$(openssl rand -hex 32)
+          export TGB_ENCRYPTION_KEY=$(openssl rand -hex 32)
+          trap 'docker compose down -v' EXIT
+          export TGB_IMAGE=telegram-backup:ci
+          export TGB_BIND_ADDR=127.0.0.1
+          docker compose up -d --no-build --pull missing --wait --wait-timeout 120
+          test "$(docker inspect -f '{{.Name}}' "$(docker compose ps -q app)")" = /telegram-backup
+          test "$(docker inspect -f '{{.Name}}' "$(docker compose ps -q postgres)")" = /telegram-backup-postgres
+          test "$(docker inspect -f '{{.Name}}' "$(docker compose ps -aq migrate)")" = /telegram-backup-migrate
+          test "$(docker compose port app 80)" = 127.0.0.1:8080
+          test "$(docker inspect -f '{{.Config.User}}' telegram-backup)" = 10001:10001
+          docker compose exec -T app server -healthcheck
+          curl -fsS -H "Authorization: Bearer $TGB_ADMIN_TOKEN" http://127.0.0.1:8080/api/version | jq -e --arg sha "$GITHUB_SHA" '.commit == $sha and .version != "local" and .build_time != ""'
+          curl -fsS -H "Authorization: Bearer $TGB_ADMIN_TOKEN" http://127.0.0.1:8080/api/capabilities | jq -e '.workers_enabled == true'
+          curl -fsS -H "Authorization: Bearer $TGB_ADMIN_TOKEN" http://127.0.0.1:8080/api/monitor | jq -e '.disk.quota_bytes > 0'
+      - name: Export verified application image
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish == true && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+        run: docker save telegram-backup:ci | gzip -1 > image-${{ matrix.arch }}.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish == true && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+        with:
+          name: verified-image-${{ matrix.arch }}
+          path: image-${{ matrix.arch }}.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+  checks:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish == true && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    uses: ./.github/workflows/checks.yml
+  publish:
+    needs: [verify, checks]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish == true && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/hctty27/telegram-backup
+      GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REF: ${{ github.ref }}
+      RELEASE_VERSION: ${{ inputs.version }}
+      SHA: ${{ github.sha }}
+      BUILD_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: verified-image-*
+          path: images
+          merge-multiple: true
+      - name: Publish verified images and multi-platform manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$REF" != refs/heads/main || "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+            echo "Only explicit manual releases from main are allowed" >&2
+            exit 1
+          fi
+          if [[ -n "$RELEASE_VERSION" && ! "$RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid stable image version" >&2
+            exit 1
+          fi
+          # Never publish an older main revision after a newer merge.
+          current=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
+          [[ "$current" == "$SHA" ]] || { echo "main advanced; explicitly request a fresh release" >&2; exit 1; }
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          for arch in amd64 arm64; do
+            gzip -dc "images/image-$arch.tar.gz" | docker load
+            test "$(docker image inspect telegram-backup:ci --format '{{.Architecture}}')" = "$arch"
+            test "$(docker image inspect telegram-backup:ci --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$SHA"
+            tag="$IMAGE:build-$BUILD_ID-$arch"
+            docker tag telegram-backup:ci "$tag"
+            docker push "$tag"
+            docker image rm telegram-backup:ci "$tag"
+          done
+          tags=(-t "$IMAGE:sha-$SHA" -t "$IMAGE:latest")
+          if [[ -n "$RELEASE_VERSION" ]]; then tags+=(-t "$IMAGE:$RELEASE_VERSION"); fi
+          current=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
+          [[ "$current" == "$SHA" ]] || { echo "main advanced; refusing to update release tags" >&2; exit 1; }
+          docker buildx imagetools create "${tags[@]}" "$IMAGE:build-$BUILD_ID-amd64" "$IMAGE:build-$BUILD_ID-arm64"
+          docker buildx imagetools inspect "$IMAGE:sha-$SHA"
