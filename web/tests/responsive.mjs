@@ -105,13 +105,13 @@ for(const [label,type,options] of cases){
    freshPolicy={...freshPolicy,...data};return route.fulfill({json:{ok:true}});
   }
   if(name==="chats/2/stop"&&req.method()==="POST"){
-   chatPolicy={...chatPolicy,enabled:false,download_enabled:false,upload_enabled:false,stopped_at:"2026-11-28T00:00:00Z",cancellation_pending:false};
+   chatPolicy={...chatPolicy,enabled:false,download_enabled:false,upload_enabled:false,stopped_at:"2026-11-28T00:00:00Z",desired_state:"stopped",pause_pending:false,cancellation_pending:false};
    return route.fulfill({json:{ok:true,cancelled_count:1,cancellation_pending:false}});
   }
   if(name==="chats/2/queue")return route.fulfill({json:{}});
   if(name==="chats/2/backup-state"&&req.method()==="POST"){
    const data=req.postDataJSON();assert.deepEqual(Object.keys(data),["running"]);
-   chatPolicy={...chatPolicy,enabled:data.running,download_enabled:data.running,upload_enabled:data.running,stopped_at:data.running?null:chatPolicy.stopped_at};
+   chatPolicy={...chatPolicy,enabled:data.running,download_enabled:data.running,upload_enabled:data.running,stopped_at:data.running?null:chatPolicy.stopped_at,desired_state:data.running?"running":"paused",pause_pending:!data.running};
    return route.fulfill({json:{ok:true}});
   }
   if(name==="chats/2/policy"&&req.method()==="PATCH"){
@@ -204,7 +204,10 @@ for(const [label,type,options] of cases){
     await page.getByText("备份状态：已启用",{exact:true}).waitFor();
     await page.getByLabel("补偿扫描间隔（秒）").fill("600");
     await page.getByRole("button",{name:"暂停备份",exact:true}).click();
-    await page.getByText("备份状态：已暂停",{exact:true}).waitFor();
+    await page.getByText("备份状态：暂停中",{exact:true}).waitFor();
+    assert.equal(await page.getByRole("button",{name:"暂停备份",exact:true}).count(),0);
+    chatPolicy={...chatPolicy,pause_pending:false};
+    await page.getByText("备份状态：已暂停",{exact:true}).waitFor({timeout:15000});
     assert.equal(chatPolicy.scan_interval_seconds,300,label+" pause must not save interval");
     await page.getByRole("button",{name:"保存设置",exact:true}).click();
     await page.getByText("设置已保存，备份状态不变",{exact:true}).waitFor();
