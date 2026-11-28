@@ -53,6 +53,15 @@ func TestBackupStopAndRetryDatabase(t *testing.T){
  post(taskPath+"/discard-partial",`{"confirm":true}`,409)
  var desired string
  if err=pool.QueryRow(ctx,"SELECT desired_state FROM backup_policies WHERE chat_id=$1",chat).Scan(&desired);err!=nil||desired!="running"{t.Fatalf("initial desired state: %s %v",desired,err)}
+ // The old stage flags cannot drift away from the explicit state.
+ if _,err=pool.Exec(ctx,"UPDATE backup_policies SET download_enabled=false WHERE chat_id=$1",chat);err==nil{t.Fatal("inconsistent state accepted")}
+ // Existing partial strategies can still be represented, and are normalized
+ // only by an explicit administrative operation.
+ if _,err=pool.Exec(ctx,"UPDATE backup_policies SET download_enabled=false,desired_state='legacy_partial' WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
+ post(chatPath+"/backup-state",`{"running":false}`,200)
+ if err=pool.QueryRow(ctx,"SELECT desired_state FROM backup_policies WHERE chat_id=$1",chat).Scan(&desired);err!=nil||desired!="paused"{t.Fatalf("paused desired state: %s %v",desired,err)}
+ post(chatPath+"/backup-state",`{"running":true}`,200)
+ if err=pool.QueryRow(ctx,"SELECT desired_state FROM backup_policies WHERE chat_id=$1",chat).Scan(&desired);err!=nil||desired!="running"{t.Fatalf("resumed desired state: %s %v",desired,err)}
  post(chatPath+"/stop","",200)
  if err=pool.QueryRow(ctx,"SELECT desired_state FROM backup_policies WHERE chat_id=$1",chat).Scan(&desired);err!=nil||desired!="stopped"{t.Fatalf("stopped desired state: %s %v",desired,err)}
  var stopped,cancelled,enabled bool
