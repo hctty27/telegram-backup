@@ -165,7 +165,7 @@ func(a *Actions)Routes(r chi.Router){
    WHERE s.chat_id=$1 AND p.chat_id=s.chat_id AND p.enabled`,id)
   if err!=nil||tag.RowsAffected()!=1{fail(w);return};reply(w,map[string]bool{"ok":true})
  })
- // Cancel only work that has not started (or is between retry attempts).
+ // Persist cancellation and signal active River transfers in the same transaction.
  // Lock the media first, as admission and stage handoff also update that row.
  r.Post("/tasks/{id}/cancel",func(w http.ResponseWriter,r *http.Request){
   id,err:=idParam(r);if err!=nil{fail(w);return}
@@ -184,16 +184,23 @@ func(a *Actions)Routes(r chi.Router){
   var ids []int64;var running bool
   for rows.Next(){var jobID int64;var jobState string;if err=rows.Scan(&jobID,&jobState);err!=nil{rows.Close();fail(w);return};ids=append(ids,jobID);running=running||jobState=="running"}
   err=rows.Err();rows.Close();if err!=nil{fail(w);return}
-  if running{http.Error(w,"running transfer must finish or pause before cancellation",409);return}
   for _,jobID:=range ids{if _,err=a.Engine.Jobs.JobCancelTx(ctx,tx,jobID);err!=nil{fail(w);return}}
   if _,err=tx.Exec(ctx,"UPDATE media_files SET cancelled_at=now(),updated_at=now() WHERE id=$1",id);err!=nil{fail(w);return}
-  if tx.Commit(ctx)!=nil{fail(w);return};reply(w,map[string]bool{"ok":true})
+  if tx.Commit(ctx)!=nil{fail(w);return};reply(w,map[string]bool{"ok":true,"cancellation_pending":running})
  })
  r.Post("/tasks/{id}/retry",func(w http.ResponseWriter,r *http.Request){
   id,err:=idParam(r);if err!=nil{fail(w);return}
   tx,err:=a.Pool.Begin(r.Context());if err!=nil{fail(w);return};defer tx.Rollback(r.Context())
   var state string;var cancelled,enqueued bool
   if err=tx.QueryRow(r.Context(),"SELECT state,cancelled_at IS NOT NULL,download_enqueued FROM media_files WHERE id=$1 FOR UPDATE",id).Scan(&state,&cancelled,&enqueued);err!=nil||state=="completed"||state=="blocked"{fail(w);return}
+  if cancelled{
+   var active bool
+   if err=tx.QueryRow(r.Context(),`SELECT EXISTS(SELECT 1 FROM river_job j
+    WHERE j.state IN ('available','pending','running','retryable','scheduled')
+    AND ((j.kind='media_download' AND j.args->>'media_id'=$1::text)
+    OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id'))))`,id).Scan(&active);err!=nil{fail(w);return}
+   if active{http.Error(w,"cancellation still pending",409);return}
+  }
   if cancelled&&!enqueued&&state=="discovered"{
    if _,err=tx.Exec(r.Context(),"UPDATE media_files SET cancelled_at=NULL,updated_at=now() WHERE id=$1",id);err!=nil{fail(w);return}
    if tx.Commit(r.Context())!=nil{fail(w);return};reply(w,map[string]bool{"ok":true});return
