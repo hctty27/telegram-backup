@@ -29,7 +29,7 @@ func TestBackupStopAndRetryDatabase(t *testing.T){
  if err=pool.QueryRow(ctx,"INSERT INTO telegram_accounts(api_id,api_hash_ciphertext,enabled) VALUES(123,decode('','hex'),true) RETURNING id").Scan(&account);err!=nil{t.Fatal(err)}
  if err=pool.QueryRow(ctx,"INSERT INTO telegram_chats(account_id,peer_kind,peer_id,title,enabled) VALUES($1,'chat',9001,'stop-test',true) RETURNING id",account).Scan(&chat);err!=nil{t.Fatal(err)}
  if err=pool.QueryRow(ctx,"INSERT INTO storage_remotes(name,kind,config_ciphertext,enabled) VALUES($1,'test',decode('','hex'),true) RETURNING id","stop-test-"+time.Now().Format("20060102150405.000000000")).Scan(&remote);err!=nil{t.Fatal(err)}
- if _,err=pool.Exec(ctx,"INSERT INTO backup_policies(chat_id,remote_id,enabled) VALUES($1,$2,true)",chat,remote);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"INSERT INTO backup_policies(chat_id,remote_id,enabled,desired_state) VALUES($1,$2,true,'running')",chat,remote);err!=nil{t.Fatal(err)}
  if err=pool.QueryRow(ctx,"INSERT INTO messages(chat_id,telegram_message_id,sent_at) VALUES($1,1,now()) RETURNING id",chat).Scan(&message);err!=nil{t.Fatal(err)}
  if err=pool.QueryRow(ctx,"INSERT INTO media_files(message_id,attachment_key,filename,expected_bytes,download_enqueued) VALUES($1,'document:1','test.bin',3,true) RETURNING id",message).Scan(&media);err!=nil{t.Fatal(err)}
  if _,err=pool.Exec(ctx,"INSERT INTO media_replicas(media_id,remote_id,remote_path) VALUES($1,$2,'test.bin')",media,remote);err!=nil{t.Fatal(err)}
