@@ -45,7 +45,10 @@ func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional
   r.Get("/accounts",jsonQuery(pool,`SELECT coalesce(json_agg(x),'[]'::json) FROM
    (SELECT id::text,display_name,enabled,created_at FROM telegram_accounts ORDER BY id DESC LIMIT 100)x`))
   r.Get("/chats",jsonQuery(pool,`SELECT coalesce(json_agg(x),'[]'::json) FROM
-   (SELECT c.id::text,c.title,c.peer_kind,c.enabled,p.remote_id::text,p.scan_interval_seconds,p.download_enabled,p.upload_enabled,p.stopped_at,
+   (SELECT c.id::text,c.title,c.peer_kind,c.enabled,p.remote_id::text,p.scan_interval_seconds,p.download_enabled,p.upload_enabled,p.stopped_at,p.backup_mode,p.boundary_message_id,p.media_mask,
+ (p.backup_mode='history' AND EXISTS(SELECT 1 FROM sync_checkpoints sc WHERE sc.chat_id=c.id AND sc.history_complete)) AS history_scan_complete,
+ (p.backup_mode='history' AND EXISTS(SELECT 1 FROM sync_checkpoints sc WHERE sc.chat_id=c.id AND sc.history_complete)
+ AND NOT EXISTS(SELECT 1 FROM media_files hf JOIN messages hm ON hm.id=hf.message_id WHERE hm.chat_id=c.id AND hf.state<>'completed')) AS history_backup_complete,
  EXISTS(SELECT 1 FROM media_files f JOIN messages m ON m.id=f.message_id JOIN river_job j ON
  ((j.kind='media_download' AND j.args->>'media_id'=f.id::text) OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas rp WHERE rp.media_id=f.id AND rp.id::text=j.args->>'replica_id')))
  WHERE m.chat_id=c.id AND f.cancelled_at IS NOT NULL AND j.state IN ('available','pending','running','retryable','scheduled')) AS cancellation_pending FROM telegram_chats c LEFT JOIN backup_policies p ON p.chat_id=c.id ORDER BY c.id DESC LIMIT 100)x`))
