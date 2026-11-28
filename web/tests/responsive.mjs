@@ -94,7 +94,8 @@ for(const [label,type,options] of cases){
    const offset=Number(params.get("offset")),limit=Number(params.get("limit"));
    return route.fulfill({json:{rows:filtered.slice(offset,offset+limit),total:filtered.length}});
   }
-  if(name==="tasks/5/cancel"&&req.method()==="POST"){deferredTask={...deferredTask,state:"cancelled"};return route.fulfill({json:{ok:true}});}
+  if(name==="tasks/5/cancel"&&req.method()==="POST"){deferredTask={...deferredTask,state:"cancelled",can_discard_partial:true};return route.fulfill({json:{ok:true}});}
+  if(name==="tasks/5/discard-partial"&&req.method()==="POST"){assert.equal(deferredTask.state,"cancelled");assert.equal(req.postDataJSON().confirm,true);return route.fulfill({json:{ok:true,removed_bytes:4096}});}
   if(name==="tasks/5/retry"&&req.method()==="POST"){deferredTask={...deferredTask,state:"discovered"};return route.fulfill({json:{ok:true}});}
   if(name==="chats")return route.fulfill({json:[chatPolicy,freshPolicy]});
   if(name==="chats/6/queue")return route.fulfill({json:{}});
@@ -172,6 +173,9 @@ for(const [label,type,options] of cases){
     await page.getByRole("button",{name:"取消任务",exact:true}).click();
     await page.getByText("已取消，保留本地与云端文件",{exact:true}).waitFor();
     await page.getByLabel("选择失败任务").selectOption("5");
+    page.once("dialog",dialog=>dialog.accept());
+    await page.getByRole("button",{name:"清理下载断点",exact:true}).click();
+    await page.getByText("已清理下载断点（4,096 字节），任务仍为已取消",{exact:true}).waitFor();
     await page.getByRole("button",{name:"重试",exact:true}).click();
     await page.getByText("已重新入队",{exact:true}).waitFor();
     await page.getByRole("button",{name:"下一页",exact:true}).click();
