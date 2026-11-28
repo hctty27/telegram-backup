@@ -100,10 +100,15 @@ for(const [label,type,options] of cases){
   if(name==="tasks/5/retry"&&req.method()==="POST"){deferredTask={...deferredTask,state:"discovered"};return route.fulfill({json:{ok:true}});}
   if(["accounts","chats","storage"].includes(name)&&req.method()==="GET"){
    const params=new URL(req.url()).searchParams;
-   const source=name==="chats"?[chatPolicy,freshPolicy]:fixtures[name];
+   const source=name==="chats"?[chatPolicy,freshPolicy,...Array.from({length:123},(_,i)=>({id:String(300+i),title:"older-group-"+i,peer_kind:"chat",enabled:false,remote_id:null}))]:fixtures[name];
    if(!params.has("limit"))return route.fulfill({json:source});
    const offset=Number(params.get("offset")),limit=Number(params.get("limit"));
-   return route.fulfill({json:{rows:source.slice(offset,offset+limit),total:source.length}});
+   const search=(params.get("search")||"").toLowerCase(),state=params.get("state")||"";
+   const filtered=source.filter(r=>{
+    const label=name!=="chats"?String(r.enabled):!r.remote_id?"未配置":r.desired_state==="stopped"?"已停止":r.desired_state==="paused"?(r.pause_pending?"暂停中":"已暂停"):"已启用";
+    return (!search||String(r.title||r.display_name||r.name||"").toLowerCase().includes(search))&&(!state||state===label);
+   });
+   return route.fulfill({json:{rows:filtered.slice(offset,offset+limit),total:filtered.length}});
   }
   if(name==="chats/6/queue")return route.fulfill({json:{}});
   if(name==="chats/6/policy"&&req.method()==="PUT"){
@@ -236,6 +241,12 @@ for(const [label,type,options] of cases){
     await page.getByText("已启用自动备份",{exact:true}).waitFor();
     assert.equal(freshPolicy.backup_mode,"new");
     assert.equal(freshPolicy.media_mask,30);
+    await page.getByRole("searchbox",{name:"搜索记录"}).fill("older-group-122");
+    await page.getByText("1–1 / 1（全库匹配）",{exact:true}).waitFor();
+    await page.getByLabel("群组",{exact:true}).selectOption("422");
+    await page.getByRole("button",{name:"保存并启动备份",exact:true}).waitFor();
+    await page.getByRole("button",{name:"重置筛选",exact:true}).click();
+    await page.getByText("1–25 / 125（全库匹配）",{exact:true}).waitFor();
     await noOverflow(page,label+" backup controls");
    }
    if(name==="Telegram 账号"){
