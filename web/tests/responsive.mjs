@@ -13,7 +13,8 @@ const remote={id:"4",name:"drive",kind:"drive",enabled:true};
 const disk={staged_bytes:1024,free_bytes:10737418240,quota_bytes:10737418240,reserve_bytes:5368709120,promised_bytes:1024,available_bytes:5368709120};
 const overview={accounts:1,chats:1,completed:1200,active:1,failed:1,staged_bytes:1024,verified_bytes:1234567890123};
 const version={service:"telegram-backup",version:"main-123456789abc",commit:"123456789abcdef0123456789abcdef012345678",build_time:"2026-11-28T00:00:00Z",go_version:"go1.27.4",platform:"linux/amd64"};
-const fixtures={version,overview,accounts:[account],chats:[group],tasks:[task],archive:[{...task,state:"completed"}],storage:[remote],capabilities:{workers_enabled:true,google_oauth:true}};
+const settings={workers_enabled:true,cache_bytes:10737418240,reserve_bytes:5368709120,download_workers:2,upload_workers:2,scan_workers:1,cleanup_workers:1,scheduler_interval_seconds:15,max_attempts:10,history_high_water:500,history_low_water:200,cleanup_verified_only:true};
+const fixtures={version,overview,settings,accounts:[account],chats:[group],tasks:[task],archive:[{...task,state:"completed"}],storage:[remote],capabilities:{workers_enabled:true,google_oauth:true}};
 const cases=[
  ["compact 320px",chromium,{viewport:{width:320,height:720},isMobile:true,hasTouch:true}],
  ["iPhone Safari emulation",webkit,{...devices["iPhone 13"]}],
@@ -130,12 +131,19 @@ for(const [label,type,options] of cases){
   await theme.click();
   await page.waitForFunction(()=>document.documentElement.classList.contains("dark")===(getComputedStyle(document.documentElement).colorScheme==="dark"));
   await noOverflow(page,label+" theme");
-  const pages=[["Telegram 账号","添加与授权 Telegram 账号"],["群组管理","备份策略"],["任务中心","失败任务恢复"],["媒体归档",null],["云存储","添加 Google Drive"]];
+  const pages=[["Telegram 账号","添加与授权 Telegram 账号"],["群组管理","备份策略"],["任务中心","失败任务恢复"],["媒体归档",null],["云存储","添加 Google Drive"],["系统设置","当前运行配置"]];
   for(const [name,heading] of pages){
    if(mobile)await page.getByRole("button",{name:"打开导航"}).click();
    await nav.getByRole("button",{name,exact:true}).click();
    await page.getByRole("heading",{name,exact:true,level:1}).waitFor();
    if(heading)await page.getByRole("heading",{name:heading,exact:true}).waitFor();
+   if(name==="系统设置"){
+    await page.getByRole("heading",{name:"传输与调度",exact:true}).waitFor();
+    await page.getByRole("heading",{name:"磁盘保护",exact:true}).waitFor();
+    await page.getByText("10.0 GiB",{exact:true}).waitFor();
+    await noOverflow(page,label+" settings");
+    continue;
+   }
    if(mobile){
     assert.equal(await nav.isVisible(),false,label+" nav did not close");
     await page.getByTestId("mobile-records").waitFor({state:"visible"});
