@@ -98,7 +98,13 @@ for(const [label,type,options] of cases){
   if(name==="tasks/5/cancel"&&req.method()==="POST"){deferredTask={...deferredTask,state:"cancelled",can_discard_partial:true};return route.fulfill({json:{ok:true}});}
   if(name==="tasks/5/discard-partial"&&req.method()==="POST"){assert.equal(deferredTask.state,"cancelled");assert.equal(req.postDataJSON().confirm,true);return route.fulfill({json:{ok:true,removed_bytes:4096}});}
   if(name==="tasks/5/retry"&&req.method()==="POST"){deferredTask={...deferredTask,state:"discovered"};return route.fulfill({json:{ok:true}});}
-  if(name==="chats")return route.fulfill({json:[chatPolicy,freshPolicy]});
+  if(["accounts","chats","storage"].includes(name)&&req.method()==="GET"){
+   const params=new URL(req.url()).searchParams;
+   const source=name==="chats"?[chatPolicy,freshPolicy]:fixtures[name];
+   if(!params.has("limit"))return route.fulfill({json:source});
+   const offset=Number(params.get("offset")),limit=Number(params.get("limit"));
+   return route.fulfill({json:{rows:source.slice(offset,offset+limit),total:source.length}});
+  }
   if(name==="chats/6/queue")return route.fulfill({json:{}});
   if(name==="chats/6/policy"&&req.method()==="PUT"){
    const data=req.postDataJSON();assert.equal(data.backup_mode,"new");assert.equal(data.media_mask,30);assert.equal(data.enabled,true);
