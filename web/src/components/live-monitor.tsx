@@ -1,6 +1,7 @@
 import {useEffect,useState} from "react"
 import {Activity,HardDrive} from "lucide-react"
 import {Card} from "@/components/ui/card"
+import {apiFetch} from "@/lib/api"
 
 type Disk={staged_bytes:number;free_bytes:number;quota_bytes:number;reserve_bytes:number;promised_bytes:number;available_bytes:number}
 type Transfer={id:string;media_id:string;stage:string;bytes:number;total:number;speed:number}
@@ -11,7 +12,7 @@ function size(n:number){
  const u=["B","KiB","MiB","GiB","TiB"],i=Math.min(4,Math.max(0,Math.floor(Math.log(n)/Math.log(1024))))
  return (n/1024**i).toFixed(i?1:0)+" "+u[i]
 }
-function useMonitor(token:string,enabled:boolean){
+function useMonitor(enabled:boolean){
  const [snapshot,setSnapshot]=useState<Snapshot|null>(null)
  const [connected,setConnected]=useState(false)
  useEffect(()=>{
@@ -24,7 +25,7 @@ function useMonitor(token:string,enabled:boolean){
    controller=new AbortController()
    let reader:ReadableStreamDefaultReader<Uint8Array>|undefined
    try{
-    const res=await fetch("/api/monitor/events",{headers:{Authorization:"Bearer "+token,Accept:"text/event-stream"},signal:controller.signal,cache:"no-store"})
+    const res=await apiFetch("monitor/events",{headers:{Accept:"text/event-stream"},signal:controller.signal})
     if(!res.ok||!res.body)throw new Error("stream unavailable")
     reader=res.body.getReader()
     const decoder=new TextDecoder()
@@ -56,15 +57,15 @@ function useMonitor(token:string,enabled:boolean){
   }
   setSnapshot(null);setConnected(false);void connect()
   return ()=>{stopped=true;controller?.abort();if(retry)clearTimeout(retry)}
- },[token,enabled])
+ },[enabled])
  return {snapshot,connected}
 }
 function Bar({n,total,label}:{n:number;total:number;label:string}){
  const percent=total>0?Math.max(0,Math.min(100,n/total*100)):0
  return <div className="h-2 overflow-hidden rounded-full bg-background ring-1 ring-border" role="progressbar" aria-label={label} aria-valuenow={Math.round(percent)} aria-valuemin={0} aria-valuemax={100}><div className="h-full rounded-full bg-blue-600 transition-[width]" style={{width:percent+"%"}}/></div>
 }
-export function LiveMonitor({token,enabled}:{token:string;enabled:boolean}){
- const {snapshot,connected}=useMonitor(token,enabled)
+export function LiveMonitor({enabled}:{enabled:boolean}){
+ const {snapshot,connected}=useMonitor(enabled)
  if(!enabled)return null
  const disk=snapshot?.disk
  return <div className="grid gap-4 lg:grid-cols-2">

@@ -81,6 +81,7 @@ jobs:
         run: |
           set -euo pipefail
           go build -o /tmp/tgb-server ./cmd/server
+          export TGB_ADMIN_COOKIE_SECURE=false
           /tmp/tgb-server &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
@@ -92,6 +93,24 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/overview)" = 401
           curl -fsS -H "Authorization: Bearer $TGB_ADMIN_TOKEN" http://127.0.0.1:8080/api/overview | jq -e '.accounts == 0 and .completed == 0'
           curl -fsS http://127.0.0.1:8080/ | grep -q 'TelegramBackup'
+          base=http://127.0.0.1:8080/api
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TGB_ADMIN_TOKEN" "$base/auth/login")" = 403
+          curl -fsS -c /tmp/tgb-cookie -X POST -H 'X-TGB-Request: 1' -H "Authorization: Bearer $TGB_ADMIN_TOKEN" "$base/auth/login"
+          grep -q '#HttpOnly_' /tmp/tgb-cookie
+          curl -fsS -b /tmp/tgb-cookie "$base/auth/session"
+          curl -fsS -b /tmp/tgb-cookie "$base/overview" | jq -e '.accounts == 0'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/tgb-cookie -X POST "$base/auth/logout")" = 403
+          kill "$pid"; wait "$pid" || true
+          /tmp/tgb-server &
+          pid=$!
+          for i in $(seq 1 30); do
+            if curl -fsS "$base/ready" >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS -b /tmp/tgb-cookie "$base/auth/session"
+          curl -fsS -b /tmp/tgb-cookie -X POST -H 'X-TGB-Request: 1' "$base/auth/logout"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/tgb-cookie "$base/auth/session")" = 401
+          rm -f /tmp/tgb-cookie
       - name: Durable backup pipeline integration test
         env:
           TGB_INTEGRATION_DATABASE_URL: postgres://postgres:ci-only-password@127.0.0.1:5432/telegram_backup_test?sslmode=disable

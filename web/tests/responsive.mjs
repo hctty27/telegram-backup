@@ -33,6 +33,7 @@ for(const [label,type,options] of cases){
  const errors=[];
  page.on("pageerror",error=>errors.push(error.message));
  let postAccount=false;
+ let signedIn=false;
  let loginState={state:"idle"};
  let codeTries=0;
  let passwordTries=0;
@@ -41,7 +42,15 @@ for(const [label,type,options] of cases){
  await page.route("**/api/**",async route=>{
   const req=route.request();
   const name=new URL(req.url()).pathname.slice(5);
-  if(req.headers().authorization!=="Bearer "+token)return route.fulfill({status:401,body:"unauthorized"});
+  if(name==="auth/login"){
+   assert.equal(req.headers().authorization,"Bearer "+token);
+   assert.equal(req.headers()["x-tgb-request"],"1");
+   signedIn=true;return route.fulfill({status:204});
+  }
+  assert.equal(req.headers().authorization,undefined);
+  if(name==="auth/logout"){signedIn=false;return route.fulfill({status:204});}
+  if(!signedIn)return route.fulfill({status:401,body:"unauthorized"});
+  if(name==="auth/session")return route.fulfill({status:204});
   if(name==="monitor/events")return route.fulfill({status:200,contentType:"text/event-stream",body:"data: "+JSON.stringify({disk,transfers:[{id:"1",media_id:"3",stage:"download",bytes:1024,total:4096,speed:200}]})+"\n\n"});
   if(name==="accounts/1/login")return route.fulfill({json:loginState});
   if(name.startsWith("accounts/1/")&&req.method()==="POST"){
@@ -80,6 +89,8 @@ for(const [label,type,options] of cases){
   await page.getByLabel("管理令牌").fill(token);
   await noOverflow(page,label+" login");
   await page.getByRole("button",{name:"进入控制台"}).click();
+  await page.getByText("已归档文件",{exact:true}).waitFor();
+  await page.reload();
   await page.getByText("已归档文件",{exact:true}).waitFor();
   await page.getByText("磁盘保护",{exact:true}).waitFor();
   assert.equal(await page.getByText("开发版").count(),0,label+" development badge");
@@ -146,6 +157,8 @@ for(const [label,type,options] of cases){
    }
   }
   await page.getByRole("button",{name:"退出",exact:true}).click();
+  await page.getByRole("button",{name:"进入控制台"}).waitFor();
+  await page.reload();
   await page.getByRole("button",{name:"进入控制台"}).waitFor();
   assert.deepEqual(errors,[],label+" page errors");
   console.log("PASS "+label);
