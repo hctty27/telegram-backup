@@ -33,6 +33,11 @@ func(cloudStub)UploadVerified(_ context.Context,p,_,_ string)(storage.Verified,e
  h:=sha256.Sum256(b)
  return storage.Verified{ID:"test-object",Bytes:int64(len(b)),SHA256:hex.EncodeToString(h[:])},nil
 }
+func TestHistoryWatermarks(t *testing.T){
+ for _,tc:=range []struct{held bool;n int64;want bool}{{false,499,false},{false,500,true},{true,201,true},{true,200,false},{false,200,false}}{
+  if got:=historyWait(tc.held,tc.n);got!=tc.want{t.Fatalf("held=%v pending=%d got=%v want=%v",tc.held,tc.n,got,tc.want)}
+ }
+}
 func TestSafeName(t *testing.T){
  for _,input:=range []string{"../../abc.mp4","a\\b.mp4","..","a:b","a\x00b"}{
   name:=safeName(input)
@@ -79,11 +84,22 @@ func TestDurablePipeline(t *testing.T){
  var count int
  if err=pool.QueryRow(ctx,"SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=$1",chat).Scan(&count);err!=nil||count!=1{t.Fatalf("media dedup: count=%d err=%v",count,err)}
  if err=pool.QueryRow(ctx,"SELECT f.id,p.id FROM media_files f JOIN messages m ON m.id=f.message_id JOIN media_replicas p ON p.media_id=f.id WHERE m.chat_id=$1",chat).Scan(&media,&replica);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"UPDATE backup_policies SET download_enabled=false WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
+ if err=e.Schedule(ctx);err!=nil{t.Fatal(err)}
+ var admitted bool
+ if err=pool.QueryRow(ctx,"SELECT download_enqueued FROM media_files WHERE id=$1",media).Scan(&admitted);err!=nil||admitted{t.Fatalf("paused admission: %v %v",admitted,err)}
+ if err=e.Download(ctx,queue.DownloadArgs{MediaID:media});err==nil{t.Fatal("paused download did not snooze")}
+ if _,err=pool.Exec(ctx,"UPDATE backup_policies SET download_enabled=true WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
+ if err=e.Schedule(ctx);err!=nil{t.Fatal(err)}
+ if err=pool.QueryRow(ctx,"SELECT download_enqueued FROM media_files WHERE id=$1",media).Scan(&admitted);err!=nil||!admitted{t.Fatalf("resume admission: %v %v",admitted,err)}
  if err=e.Download(ctx,queue.DownloadArgs{MediaID:media});err!=nil{t.Fatal(err)}
  var local,state string
  if err=pool.QueryRow(ctx,"SELECT local_path,state FROM media_files WHERE id=$1",media).Scan(&local,&state);err!=nil||state!="downloaded"{t.Fatalf("staging: %s %v",state,err)}
  if err=e.Cleanup(ctx,queue.CleanupArgs{MediaID:media});err!=nil{t.Fatal(err)}
  if _,err=os.Stat(local);err!=nil{t.Fatal("unverified local file deleted")}
+ if _,err=pool.Exec(ctx,"UPDATE backup_policies SET upload_enabled=false WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
+ if err=e.Upload(ctx,queue.UploadArgs{ReplicaID:replica});err==nil{t.Fatal("paused upload did not snooze")}
+ if _,err=pool.Exec(ctx,"UPDATE backup_policies SET upload_enabled=true WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
  if err=e.Upload(ctx,queue.UploadArgs{ReplicaID:replica});err!=nil{t.Fatal(err)}
  if err=pool.QueryRow(ctx,"SELECT state FROM media_files WHERE id=$1",media).Scan(&state);err!=nil||state!="cleanup_pending"{t.Fatalf("verify: %s %v",state,err)}
  if err=e.Cleanup(ctx,queue.CleanupArgs{MediaID:media});err!=nil{t.Fatal(err)}
