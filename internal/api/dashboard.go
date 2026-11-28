@@ -2,8 +2,6 @@ package api
 
 import(
  "context"
- "crypto/sha256"
- "crypto/subtle"
  "encoding/json"
  "errors"
  "io/fs"
@@ -18,7 +16,7 @@ import(
 
 func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional ...func(chi.Router))(http.Handler,error){
  if pool==nil||len(token)<32||assets==nil{return nil,errors.New("database, assets, and a strong admin token required")}
- hash:=sha256.Sum256([]byte(token))
+ auth,err:=newAdminAuth(pool,token);if err!=nil{return nil,err}
  r:=chi.NewRouter()
  r.Get("/api/health",NewRouter().ServeHTTP)
  r.Get("/api/ready",func(w http.ResponseWriter,r *http.Request){
@@ -27,15 +25,9 @@ func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional
   w.WriteHeader(204)
  })
  r.Route("/api",func(r chi.Router){
-  r.Use(func(next http.Handler)http.Handler{return http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
-   w.Header().Set("Cache-Control","no-store")
-   h:=r.Header.Get("Authorization")
-   got:=sha256.Sum256([]byte(strings.TrimPrefix(h,"Bearer ")))
-   if !strings.HasPrefix(h,"Bearer ")||subtle.ConstantTimeCompare(got[:],hash[:])!=1{
-    http.Error(w,"unauthorized",401);return
-   }
-   next.ServeHTTP(w,r)
-  })})
+  r.Group(func(r chi.Router){
+  r.Use(auth.require)
+  r.Get("/auth/session",func(w http.ResponseWriter,r *http.Request){w.WriteHeader(http.StatusNoContent)})
   r.Get("/version",func(w http.ResponseWriter,r *http.Request){
    w.Header().Set("Content-Type","application/json")
    _=json.NewEncoder(w).Encode(buildinfo.Current())
@@ -65,6 +57,9 @@ func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional
   for _,register:=range additional{register(r)}
   r.Get("/storage",jsonQuery(pool,`SELECT coalesce(json_agg(x),'[]'::json) FROM
    (SELECT id::text,name,kind,enabled FROM storage_remotes ORDER BY id DESC LIMIT 100)x`))
+  })
+  r.Post("/auth/login",auth.login)
+  r.Post("/auth/logout",auth.logout)
  })
  fileServer:=http.FileServerFS(assets)
  r.Get("/*",func(w http.ResponseWriter,r *http.Request){
