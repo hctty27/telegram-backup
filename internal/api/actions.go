@@ -14,6 +14,7 @@ import(
  "github.com/hctty27/telegram-backup/internal/queue"
  "github.com/hctty27/telegram-backup/internal/storage"
  "github.com/hctty27/telegram-backup/internal/telegram"
+ "github.com/hctty27/telegram-backup/internal/transfer"
  "github.com/jackc/pgx/v5"
  "github.com/jackc/pgx/v5/pgxpool"
 )
@@ -253,6 +254,26 @@ func(a *Actions)Routes(r chi.Router){
   if state=="completed"||state=="cleanup_pending"||state=="blocked"{http.Error(w,"task cannot be cancelled",409);return}
   running,err:=a.cancelMediaJobs(ctx,tx,id);if err!=nil{fail(w);return}
   if tx.Commit(ctx)!=nil{fail(w);return};reply(w,map[string]bool{"ok":true,"cancellation_pending":running})
+ })
+ // Explicitly discard only a cancelled, settled download's unpublished prefix.
+ r.Post("/tasks/{id}/discard-partial",func(w http.ResponseWriter,r *http.Request){
+  id,err:=idParam(r);if err!=nil{fail(w);return}
+  var req struct{Confirm bool `json:"confirm"`}
+  if decode(w,r,&req)!=nil||!req.Confirm{fail(w);return}
+  ctx:=r.Context()
+  tx,err:=a.Pool.Begin(ctx);if err!=nil{fail(w);return};defer tx.Rollback(ctx)
+  var state string;var cancelled,hasLocal bool
+  if err=tx.QueryRow(ctx,"SELECT state,cancelled_at IS NOT NULL,local_path IS NOT NULL FROM media_files WHERE id=$1 FOR UPDATE",id).Scan(&state,&cancelled,&hasLocal);err!=nil{fail(w);return}
+  if !cancelled||hasLocal||(state!="discovered"&&state!="downloading"&&state!="retry_wait"){http.Error(w,"only cancelled unpublished downloads can be cleared",409);return}
+  var active bool
+  if err=tx.QueryRow(ctx,`SELECT EXISTS(SELECT 1 FROM river_job j WHERE j.state IN ('available','pending','running','retryable','scheduled')
+   AND ((j.kind IN ('media_download','media_cleanup') AND j.args->>'media_id'=$1::bigint::text)
+   OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id'))))`,id).Scan(&active);err!=nil{fail(w);return}
+  if active{http.Error(w,"task still active",409);return}
+  removed,err:=transfer.DiscardInactiveResume(a.Engine.Root,id)
+  if err!=nil{http.Error(w,"partial cannot be safely discarded",409);return}
+  if tx.Commit(ctx)!=nil{fail(w);return}
+  reply(w,map[string]any{"ok":true,"removed_bytes":removed})
  })
  r.Post("/tasks/{id}/retry",func(w http.ResponseWriter,r *http.Request){
   id,err:=idParam(r);if err!=nil{fail(w);return}
