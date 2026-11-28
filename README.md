@@ -40,7 +40,7 @@ docker compose up -d --no-build
 docker compose ps
 ```
 
-CI 对 linux/amd64 和 linux/arm64 分别构建并验证实际镜像。PR、合并 main、推送代码仅运行 security 和 browser，不运行耗时的双架构 verify，也不发布镜像；推送 Git 标签不触发发布。仅仓库所有者显式手动触发 Release（选择 main，勾选 publish）且所有检查通过后，才会发布 latest 与完整 sha 标签。可选 version 输入 vX.Y.Z，同时发布对应版本镜像标签。其他分支、Git 标签和未勾选 publish 的普通手动验证不会执行 verify 或发布镜像。CI 与 Release 使用独立并发组，普通提交或 PR 不会取消 Release；正式发布串行排队（最多 100 个等待任务），发布前仍检查 main 未变化，过期提交禁止更新发布标签。可设置 TGB_IMAGE 为指定标签或 digest 以固定版本。发布失败时不应假定最新镜像已可用。
+CI 对 linux/amd64 和 linux/arm64 分别构建并验证实际镜像。PR、合并 main、推送代码仅运行 security 和 browser，不运行耗时的双架构 verify，也不发布镜像；推送 Git 标签不触发发布。仅仓库所有者显式触发 Release（手动选择 main、勾选 publish，或创建下述精确 Issue 请求）且所有检查通过后，才会发布 latest 与完整 sha 标签。可选 version 输入 vX.Y.Z，同时发布对应版本镜像标签。其他分支、Git 标签、普通 Issue 和未勾选 publish 的普通手动验证不会执行 verify 或发布镜像。Issue 入口只发布默认 main 提交版本；如需稳定版本标签仍使用手动 version 参数。CI 与 Release 使用独立并发组，普通提交或 PR 不会取消 Release；正式发布串行排队（最多 100 个等待任务），发布前仍检查 main 未变化，过期提交禁止更新发布标签。可设置 TGB_IMAGE 为指定标签或 digest 以固定版本。发布失败时不应假定最新镜像已可用。
 
 手动发布（在 Actions 中选择 Release，或使用仓库所有者的 GitHub CLI 登录）：
 
@@ -50,6 +50,8 @@ gh workflow run release.yml --ref main -f publish=true
 ```
 
 合并和发布是独立操作；不要在未收到所有者明确发布指令时运行上述命令。
+
+GitHub 插件等不支持 workflow_dispatch 的客户端：在收到仓库所有者明确发布指令后，读取 main 当前完整 SHA，使用仓库所有者身份创建一个 Issue，标题精确为 `Release main <完整SHA>`，正文精确为 `Explicitly publish current main to GHCR.`。只接受新建 Issue 事件（不接受评论或编辑），并校验事件 actor、triggering_actor、Issue 作者及 OWNER 关联、默认分支 main、标题内 SHA 与事件 SHA 一致。普通 Issue 不会运行 verify。发布请求不修改代码；若 main 已变化或身份不符，请重新读取 main 并由所有者明确发起新请求。创建 Issue 后检查 Actions 中 Release 任务是否成功，Issue 可在完成后关闭。
 
 开发者需要从源码构建时：
 
