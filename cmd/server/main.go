@@ -101,12 +101,13 @@ func run()error{
    login:=telegram.NewLoginManager(ctx,service)
    cloud:=&storage.Managed{Pool:pool,Box:box}
    engine:=&backup.Engine{Pool:pool,Telegram:service,Cloud:cloud,Quota:q,Progress:monitor.New(),Root:stage,MaxFile:quotaBytes}
-   jobs,err:=queue.New(pool,engine.Handlers());if err!=nil{return err};engine.Jobs=jobs
+   limits,err:=workerLimits();if err!=nil{return err}
+   jobs,err:=queue.NewWithLimits(pool,engine.Handlers(),limits);if err!=nil{return err};engine.Jobs=jobs
    residentCtx,cancelResidents:=context.WithCancel(ctx)
    residents:=telegram.NewResidents(residentCtx,service,engine.IngestLive)
    service.Residents=residents
    defer func(){cancelResidents();residents.Wait()}()
-   actions:=&api.Actions{Pool:pool,Telegram:service,Login:login,Engine:engine,Managed:cloud,CacheBytes:quotaBytes,ReserveBytes:reserveBytes}
+   actions:=&api.Actions{Pool:pool,Telegram:service,Login:login,Engine:engine,Managed:cloud,CacheBytes:quotaBytes,ReserveBytes:reserveBytes,WorkerLimits:limits}
    if redirect:=os.Getenv("TGB_GOOGLE_REDIRECT_URI");redirect!=""{
     actions.OAuth,err=api.NewDriveOAuth(cloud,redirect);if err!=nil{return err}
    }
@@ -168,4 +169,12 @@ func gibSetting(name string,fallback int64)(int64,error){
  value,err:=strconv.ParseInt(raw,10,64)
  if err!=nil||value<1||value>1048576{return 0,errors.New("invalid positive GiB setting: "+name)}
  return value<<30,nil
+}
+
+func workerLimits()(queue.WorkerLimits,error){
+ limits:=queue.DefaultWorkerLimits()
+ for _,v:=range []struct{name string;dest *int}{{"TGB_DOWNLOAD_WORKERS",&limits.Download},{"TGB_UPLOAD_WORKERS",&limits.Upload}}{
+  if raw:=os.Getenv(v.name);raw!=""{n,err:=strconv.Atoi(raw);if err!=nil{return limits,errors.New("invalid worker setting: "+v.name)};*v.dest=n}
+ }
+ return limits,limits.Validate()
 }
