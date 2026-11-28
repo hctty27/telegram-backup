@@ -128,6 +128,9 @@ func(a *Actions)Routes(r chi.Router){
   remote,err:=strconv.ParseInt(req.RemoteID,10,64);if err!=nil||remote<=0{fail(w);return}
   if req.Mode!=""&&req.Mode!="all"&&req.Mode!="new"&&req.Mode!="history"{fail(w);return}
   if req.MediaMask!=nil&&(*req.MediaMask<1||*req.MediaMask>31){fail(w);return}
+  // Legacy payloads may still include the old flags, but cannot create
+  // a new partial policy. Existing partial policies require explicit control.
+  if req.DownloadEnabled!=nil&&*req.DownloadEnabled!=req.Enabled||req.UploadEnabled!=nil&&*req.UploadEnabled!=req.Enabled{http.Error(w,"use unified backup state",409);return}
   // Capture the latest message ID (not just the latest media ID) before creating
   // a scoped policy. A failed Telegram request must not start an unbounded scan.
   var boundary any
@@ -151,10 +154,10 @@ func(a *Actions)Routes(r chi.Router){
   tx,err:=a.Pool.Begin(r.Context());if err!=nil{fail(w);return};defer tx.Rollback(r.Context())
   var chatLocked int64
   if err=tx.QueryRow(r.Context(),"SELECT id FROM telegram_chats WHERE id=$1 FOR UPDATE",id).Scan(&chatLocked);err!=nil{fail(w);return}
-  var existing int64;var existingMode string;var stopped bool
-  err=tx.QueryRow(r.Context(),"SELECT remote_id,backup_mode,stopped_at IS NOT NULL FROM backup_policies WHERE chat_id=$1 FOR UPDATE",id).Scan(&existing,&existingMode,&stopped)
+  var existing int64;var existingMode,existingState string;var stopped bool
+  err=tx.QueryRow(r.Context(),"SELECT remote_id,backup_mode,desired_state,stopped_at IS NOT NULL FROM backup_policies WHERE chat_id=$1 FOR UPDATE",id).Scan(&existing,&existingMode,&existingState,&stopped)
   if err!=nil&&!errors.Is(err,pgx.ErrNoRows){fail(w);return}
-  if stopped{http.Error(w,"restart stopped backup via backup-state before replacing policy",409);return}
+  if stopped||existingState=="legacy_partial"{http.Error(w,"normalize backup via backup-state before replacing policy",409);return}
   if existing!=0&&existing!=remote{http.Error(w,"destination is immutable for an existing backup policy",409);return}
   if existing!=0&&req.Mode!=""&&req.Mode!=existingMode{http.Error(w,"backup scope is immutable for an existing policy",409);return}
   if existing==0&&(req.Mode=="new"||req.Mode=="history")&&boundary==nil{http.Error(w,"backup boundary unavailable",409);return}
@@ -162,12 +165,12 @@ func(a *Actions)Routes(r chi.Router){
   // Existing policies retain their immutable scope on legacy PUT requests.
   mode:=req.Mode;if mode==""{mode="all"}
   if existing!=0{mode="all";boundary=nil}
-  tag,err:=tx.Exec(r.Context(),`INSERT INTO backup_policies(chat_id,remote_id,enabled,scan_interval_seconds,download_enabled,upload_enabled,backup_mode,boundary_message_id,media_mask)
-  SELECT c.id,s.id,$3,$4,coalesce($5::boolean,true),coalesce($6::boolean,true),$7,$8,coalesce($9::integer,31) FROM telegram_chats c JOIN telegram_accounts a ON a.id=c.account_id
+  tag,err:=tx.Exec(r.Context(),`INSERT INTO backup_policies(chat_id,remote_id,enabled,scan_interval_seconds,download_enabled,upload_enabled,backup_mode,boundary_message_id,media_mask,desired_state)
+  SELECT c.id,s.id,$3,$4,$3,$3,$5,$6,coalesce($7::integer,31),CASE WHEN $3 THEN 'running' ELSE 'paused' END FROM telegram_chats c JOIN telegram_accounts a ON a.id=c.account_id
   CROSS JOIN storage_remotes s WHERE c.id=$1 AND s.id=$2 AND a.enabled AND s.enabled
   ON CONFLICT(chat_id) DO UPDATE SET enabled=EXCLUDED.enabled,scan_interval_seconds=EXCLUDED.scan_interval_seconds,
   stopped_at=CASE WHEN EXCLUDED.enabled THEN NULL ELSE backup_policies.stopped_at END,
-  download_enabled=coalesce($5::boolean,backup_policies.download_enabled),upload_enabled=coalesce($6::boolean,backup_policies.upload_enabled),media_mask=coalesce($9::integer,backup_policies.media_mask)`,id,remote,req.Enabled,req.Interval,req.DownloadEnabled,req.UploadEnabled,mode,boundary,req.MediaMask)
+  download_enabled=EXCLUDED.download_enabled,upload_enabled=EXCLUDED.upload_enabled,desired_state=EXCLUDED.desired_state,media_mask=coalesce($7::integer,backup_policies.media_mask)`,id,remote,req.Enabled,req.Interval,mode,boundary,req.MediaMask)
   if err!=nil||tag.RowsAffected()!=1{fail(w);return}
   if _,err=tx.Exec(r.Context(),"UPDATE telegram_chats SET enabled=$2 WHERE id=$1",id,req.Enabled);err!=nil{fail(w);return}
   if existing==0{
@@ -194,7 +197,7 @@ func(a *Actions)Routes(r chi.Router){
     WHERE p.chat_id=$1 AND p.stopped_at IS NOT NULL AND f.cancelled_at IS NOT NULL AND j.state IN ('available','pending','running','retryable','scheduled'))`,id).Scan(&pending);err!=nil{fail(w);return}
    if pending{http.Error(w,"group cancellation still pending",409);return}
   }
-  tag,err:=tx.Exec(ctx,`UPDATE backup_policies p SET enabled=$2,download_enabled=$2,upload_enabled=$2,stopped_at=CASE WHEN $2 THEN NULL ELSE p.stopped_at END
+  tag,err:=tx.Exec(ctx,`UPDATE backup_policies p SET desired_state=CASE WHEN $2 THEN 'running' WHEN p.desired_state='stopped' THEN 'stopped' ELSE 'paused' END,enabled=$2,download_enabled=$2,upload_enabled=$2,stopped_at=CASE WHEN $2 THEN NULL ELSE p.stopped_at END
    WHERE p.chat_id=$1 AND (NOT $2 OR EXISTS(SELECT 1 FROM telegram_chats c
    JOIN telegram_accounts a ON a.id=c.account_id JOIN storage_remotes s ON s.id=p.remote_id
    WHERE c.id=p.chat_id AND a.enabled AND s.enabled))`,id,*req.Running)
@@ -212,7 +215,7 @@ func(a *Actions)Routes(r chi.Router){
   tx,err:=a.Pool.Begin(ctx);if err!=nil{fail(w);return};defer tx.Rollback(ctx)
   var locked int64
   if err=tx.QueryRow(ctx,"SELECT id FROM telegram_chats WHERE id=$1 FOR UPDATE",id).Scan(&locked);err!=nil{fail(w);return}
-  tag,err:=tx.Exec(ctx,"UPDATE backup_policies SET enabled=false,download_enabled=false,upload_enabled=false,stopped_at=coalesce(stopped_at,now()) WHERE chat_id=$1",id)
+  tag,err:=tx.Exec(ctx,"UPDATE backup_policies SET desired_state='stopped',enabled=false,download_enabled=false,upload_enabled=false,stopped_at=coalesce(stopped_at,now()) WHERE chat_id=$1",id)
   if err!=nil||tag.RowsAffected()!=1{fail(w);return}
   if _,err=tx.Exec(ctx,"UPDATE telegram_chats SET enabled=false WHERE id=$1",id);err!=nil{fail(w);return}
   // Lock all cancellable media in a deterministic order before queue jobs.
@@ -244,7 +247,7 @@ func(a *Actions)Routes(r chi.Router){
  r.Post("/chats/{id}/sync",func(w http.ResponseWriter,r *http.Request){
   id,err:=idParam(r);if err!=nil{fail(w);return}
   tag,err:=a.Pool.Exec(r.Context(),`UPDATE sync_checkpoints s SET next_scan_at=now() FROM backup_policies p
-   WHERE s.chat_id=$1 AND p.chat_id=s.chat_id AND p.enabled AND (p.backup_mode<>'history' OR NOT s.history_complete)`,id)
+   WHERE s.chat_id=$1 AND p.chat_id=s.chat_id AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.enabled) AND (p.backup_mode<>'history' OR NOT s.history_complete)`,id)
   if err!=nil||tag.RowsAffected()!=1{fail(w);return};reply(w,map[string]bool{"ok":true})
  })
  // Persist cancellation and signal active River transfers in the same transaction.
