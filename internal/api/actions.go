@@ -106,25 +106,56 @@ func(a *Actions)Routes(r chi.Router){
  })
  r.Put("/chats/{id}/policy",func(w http.ResponseWriter,r *http.Request){
   id,err:=idParam(r)
-  var req struct{RemoteID string `json:"remote_id"`;Enabled bool `json:"enabled"`;Interval int `json:"scan_interval_seconds"`;DownloadEnabled *bool `json:"download_enabled"`;UploadEnabled *bool `json:"upload_enabled"`}
+  var req struct{RemoteID string `json:"remote_id"`;Enabled bool `json:"enabled"`;Interval int `json:"scan_interval_seconds"`;DownloadEnabled *bool `json:"download_enabled"`;UploadEnabled *bool `json:"upload_enabled"`;Mode string `json:"backup_mode"`;MediaMask *int `json:"media_mask"`}
   if err!=nil||decode(w,r,&req)!=nil||req.Interval<60||req.Interval>86400{fail(w);return}
   remote,err:=strconv.ParseInt(req.RemoteID,10,64);if err!=nil||remote<=0{fail(w);return}
+  if req.Mode!=""&&req.Mode!="all"&&req.Mode!="new"&&req.Mode!="history"{fail(w);return}
+  if req.MediaMask!=nil&&(*req.MediaMask<1||*req.MediaMask>31){fail(w);return}
+  // Capture the latest message ID (not just the latest media ID) before creating
+  // a scoped policy. A failed Telegram request must not start an unbounded scan.
+  var boundary any
+  var initialHigh int64
+  var initialBefore any
+  if req.Mode=="new"||req.Mode=="history"{
+   var exists bool
+   if err=a.Pool.QueryRow(r.Context(),"SELECT EXISTS(SELECT 1 FROM backup_policies WHERE chat_id=$1)",id).Scan(&exists);err!=nil{fail(w);return}
+   if !exists{
+    var account,peerID,hash int64;var kind string
+    if err=a.Pool.QueryRow(r.Context(),`SELECT c.account_id,c.peer_kind,c.peer_id,coalesce(c.access_hash,0)
+     FROM telegram_chats c JOIN telegram_accounts a ON a.id=c.account_id WHERE c.id=$1 AND a.enabled`,id).Scan(&account,&kind,&peerID,&hash);err!=nil{fail(w);return}
+    peer,err:=telegram.Peer(kind,peerID,hash);if err!=nil{fail(w);return}
+    ctx,cancel:=context.WithTimeout(r.Context(),30*time.Second)
+    page,err:=a.Engine.Telegram.ReadPage(ctx,account,peer,0,0);cancel()
+    if err!=nil||page.First<0||int64(page.First)>2147483647{http.Error(w,"cannot establish backup boundary",409);return}
+    bound:=int64(page.First);boundary=bound
+    if req.Mode=="new"{initialHigh=bound}else if bound<2147483647{initialBefore=bound+1}
+   }
+  }
   tx,err:=a.Pool.Begin(r.Context());if err!=nil{fail(w);return};defer tx.Rollback(r.Context())
   var chatLocked int64
   if err=tx.QueryRow(r.Context(),"SELECT id FROM telegram_chats WHERE id=$1 FOR UPDATE",id).Scan(&chatLocked);err!=nil{fail(w);return}
-  var existing int64
-  err=tx.QueryRow(r.Context(),"SELECT remote_id FROM backup_policies WHERE chat_id=$1 FOR UPDATE",id).Scan(&existing)
+  var existing int64;var existingMode string
+  err=tx.QueryRow(r.Context(),"SELECT remote_id,backup_mode FROM backup_policies WHERE chat_id=$1 FOR UPDATE",id).Scan(&existing,&existingMode)
   if err!=nil&&!errors.Is(err,pgx.ErrNoRows){fail(w);return}
   if existing!=0&&existing!=remote{http.Error(w,"destination is immutable for an existing backup policy",409);return}
-  tag,err:=tx.Exec(r.Context(),`INSERT INTO backup_policies(chat_id,remote_id,enabled,scan_interval_seconds,download_enabled,upload_enabled)
-  SELECT c.id,s.id,$3,$4,coalesce($5::boolean,true),coalesce($6::boolean,true) FROM telegram_chats c JOIN telegram_accounts a ON a.id=c.account_id
+  if existing!=0&&req.Mode!=""&&req.Mode!=existingMode{http.Error(w,"backup scope is immutable for an existing policy",409);return}
+  if existing==0&&(req.Mode=="new"||req.Mode=="history")&&boundary==nil{http.Error(w,"backup boundary unavailable",409);return}
+  // Existing policies retain their immutable scope on legacy PUT requests.
+  mode:=req.Mode;if mode==""{mode="all"}
+  if existing!=0{mode="all";boundary=nil}
+  tag,err:=tx.Exec(r.Context(),`INSERT INTO backup_policies(chat_id,remote_id,enabled,scan_interval_seconds,download_enabled,upload_enabled,backup_mode,boundary_message_id,media_mask)
+  SELECT c.id,s.id,$3,$4,coalesce($5::boolean,true),coalesce($6::boolean,true),$7,$8,coalesce($9::integer,31) FROM telegram_chats c JOIN telegram_accounts a ON a.id=c.account_id
   CROSS JOIN storage_remotes s WHERE c.id=$1 AND s.id=$2 AND a.enabled AND s.enabled
   ON CONFLICT(chat_id) DO UPDATE SET enabled=EXCLUDED.enabled,scan_interval_seconds=EXCLUDED.scan_interval_seconds,
   stopped_at=CASE WHEN EXCLUDED.enabled THEN NULL ELSE backup_policies.stopped_at END,
-  download_enabled=coalesce($5::boolean,backup_policies.download_enabled),upload_enabled=coalesce($6::boolean,backup_policies.upload_enabled)`,id,remote,req.Enabled,req.Interval,req.DownloadEnabled,req.UploadEnabled)
+  download_enabled=coalesce($5::boolean,backup_policies.download_enabled),upload_enabled=coalesce($6::boolean,backup_policies.upload_enabled),media_mask=coalesce($9::integer,backup_policies.media_mask)`,id,remote,req.Enabled,req.Interval,req.DownloadEnabled,req.UploadEnabled,mode,boundary,req.MediaMask)
   if err!=nil||tag.RowsAffected()!=1{fail(w);return}
   if _,err=tx.Exec(r.Context(),"UPDATE telegram_chats SET enabled=$2 WHERE id=$1",id,req.Enabled);err!=nil{fail(w);return}
-  if _,err=tx.Exec(r.Context(),"INSERT INTO sync_checkpoints(chat_id) VALUES($1) ON CONFLICT(chat_id) DO UPDATE SET next_scan_at=now()",id);err!=nil{fail(w);return}
+  if existing==0{
+   if _,err=tx.Exec(r.Context(),`INSERT INTO sync_checkpoints(chat_id,incremental_high_water,history_before_id) VALUES($1,$2,$3)
+    ON CONFLICT(chat_id) DO UPDATE SET incremental_high_water=EXCLUDED.incremental_high_water,history_before_id=EXCLUDED.history_before_id,
+    history_complete=false,scan_high_water=0,next_scan_at=now()`,id,initialHigh,initialBefore);err!=nil{fail(w);return}
+  }else if _,err=tx.Exec(r.Context(),"INSERT INTO sync_checkpoints(chat_id) VALUES($1) ON CONFLICT(chat_id) DO UPDATE SET next_scan_at=now()",id);err!=nil{fail(w);return}
   if tx.Commit(r.Context())!=nil{fail(w);return};reply(w,map[string]bool{"ok":true})
  })
  // State changes never apply unsaved settings.
@@ -181,9 +212,9 @@ func(a *Actions)Routes(r chi.Router){
  })
  r.Patch("/chats/{id}/policy",func(w http.ResponseWriter,r *http.Request){
   id,err:=idParam(r)
-  var req struct{Interval int `json:"scan_interval_seconds"`}
-  if err!=nil||decode(w,r,&req)!=nil||req.Interval<60||req.Interval>86400{fail(w);return}
-  tag,err:=a.Pool.Exec(r.Context(),"UPDATE backup_policies SET scan_interval_seconds=$2 WHERE chat_id=$1",id,req.Interval)
+  var req struct{Interval int `json:"scan_interval_seconds"`;MediaMask *int `json:"media_mask"`}
+  if err!=nil||decode(w,r,&req)!=nil||req.Interval<60||req.Interval>86400||req.MediaMask!=nil&&(*req.MediaMask<1||*req.MediaMask>31){fail(w);return}
+  tag,err:=a.Pool.Exec(r.Context(),"UPDATE backup_policies SET scan_interval_seconds=$2,media_mask=coalesce($3::integer,media_mask) WHERE chat_id=$1",id,req.Interval,req.MediaMask)
   if err!=nil||tag.RowsAffected()!=1{fail(w);return};reply(w,map[string]bool{"ok":true})
  })
  r.Get("/chats/{id}/queue",func(w http.ResponseWriter,r *http.Request){
