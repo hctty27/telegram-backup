@@ -164,11 +164,39 @@ func(a *Actions)Routes(r chi.Router){
    WHERE s.chat_id=$1 AND p.chat_id=s.chat_id AND p.enabled`,id)
   if err!=nil||tag.RowsAffected()!=1{fail(w);return};reply(w,map[string]bool{"ok":true})
  })
+ // Cancel only work that has not started (or is between retry attempts).
+ // Lock the media first, as admission and stage handoff also update that row.
+ r.Post("/tasks/{id}/cancel",func(w http.ResponseWriter,r *http.Request){
+  id,err:=idParam(r);if err!=nil{fail(w);return}
+  ctx:=r.Context()
+  tx,err:=a.Pool.Begin(ctx);if err!=nil{fail(w);return};defer tx.Rollback(ctx)
+  var state string;var cancelled bool
+  if err=tx.QueryRow(ctx,"SELECT state,cancelled_at IS NOT NULL FROM media_files WHERE id=$1 FOR UPDATE",id).Scan(&state,&cancelled);err!=nil{fail(w);return}
+  if cancelled{reply(w,map[string]bool{"ok":true});return}
+  if state=="completed"||state=="cleanup_pending"||state=="blocked"{http.Error(w,"task cannot be cancelled",409);return}
+  rows,err:=tx.Query(ctx,`SELECT j.id,j.state::text FROM river_job j
+   WHERE j.state IN ('available','pending','running','retryable','scheduled')
+   AND ((j.kind='media_download' AND j.args->>'media_id'=$1::text)
+   OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id')))
+   ORDER BY j.id FOR UPDATE OF j`,id)
+  if err!=nil{fail(w);return}
+  var ids []int64;var running bool
+  for rows.Next(){var jobID int64;var jobState string;if err=rows.Scan(&jobID,&jobState);err!=nil{rows.Close();fail(w);return};ids=append(ids,jobID);running=running||jobState=="running"}
+  err=rows.Err();rows.Close();if err!=nil{fail(w);return}
+  if running{http.Error(w,"running transfer must finish or pause before cancellation",409);return}
+  for _,jobID:=range ids{if _,err=a.Engine.Jobs.JobCancelTx(ctx,tx,jobID);err!=nil{fail(w);return}}
+  if _,err=tx.Exec(ctx,"UPDATE media_files SET cancelled_at=now(),updated_at=now() WHERE id=$1",id);err!=nil{fail(w);return}
+  if tx.Commit(ctx)!=nil{fail(w);return};reply(w,map[string]bool{"ok":true})
+ })
  r.Post("/tasks/{id}/retry",func(w http.ResponseWriter,r *http.Request){
   id,err:=idParam(r);if err!=nil{fail(w);return}
   tx,err:=a.Pool.Begin(r.Context());if err!=nil{fail(w);return};defer tx.Rollback(r.Context())
-  var state string
-  if err=tx.QueryRow(r.Context(),"SELECT state FROM media_files WHERE id=$1 FOR UPDATE",id).Scan(&state);err!=nil||state=="completed"||state=="blocked"{fail(w);return}
+  var state string;var cancelled,enqueued bool
+  if err=tx.QueryRow(r.Context(),"SELECT state,cancelled_at IS NOT NULL,download_enqueued FROM media_files WHERE id=$1 FOR UPDATE",id).Scan(&state,&cancelled,&enqueued);err!=nil||state=="completed"||state=="blocked"{fail(w);return}
+  if cancelled&&!enqueued&&state=="discovered"{
+   if _,err=tx.Exec(r.Context(),"UPDATE media_files SET cancelled_at=NULL,updated_at=now() WHERE id=$1",id);err!=nil{fail(w);return}
+   if tx.Commit(r.Context())!=nil{fail(w);return};reply(w,map[string]bool{"ok":true});return
+  }
   var jobID int64
   err=tx.QueryRow(r.Context(),`SELECT j.id FROM river_job j WHERE j.state IN ('discarded','cancelled')
   AND (($2 IN ('discovered','downloading','retry_wait') AND j.kind='media_download' AND j.args->>'media_id'=$1::text)
@@ -177,6 +205,7 @@ func(a *Actions)Routes(r chi.Router){
   ORDER BY j.id DESC LIMIT 1 FOR UPDATE`,id,state).Scan(&jobID)
   if err!=nil{http.Error(w,"no discarded job to retry",409);return}
   if _,err=a.Engine.Jobs.JobRetryTx(r.Context(),tx,jobID);err!=nil{fail(w);return}
+  if cancelled{if _,err=tx.Exec(r.Context(),"UPDATE media_files SET cancelled_at=NULL,updated_at=now() WHERE id=$1",id);err!=nil{fail(w);return}}
   if tx.Commit(r.Context())!=nil{fail(w);return};reply(w,map[string]bool{"ok":true})
  })
  r.Get("/capabilities",func(w http.ResponseWriter,r *http.Request){reply(w,map[string]any{"workers_enabled":true,"sync_mode":"realtime+polling","storage_config":"encrypted Drive OAuth token","google_oauth":a.OAuth!=nil})})
