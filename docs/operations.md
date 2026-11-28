@@ -2,7 +2,7 @@
 
 ## 配置
 
-首次安装按 [README](../README.md) 生成独立密钥。不要覆盖已存在的 .env 或删除生产数据卷。默认宿主机地址 0.0.0.0:8080，容器内 HTTP 端口 80，单应用实例。应用、数据库、迁移容器分别固定命名为 telegram-backup、telegram-backup-postgres、telegram-backup-migrate；Compose 服务仍为 app、postgres、migrate，卷名不变。固定容器名不支持同一宿主机并行部署多个实例。应用继续以非 root 用户运行，容器网络命名空间的非特权端口起点设为 80，不增加 Linux capabilities。
+首次安装按 [README](../README.md) 生成独立密钥。不要覆盖已存在的 .env 或删除生产数据目录。默认宿主机地址 0.0.0.0:8080，容器内 HTTP 端口 80，单应用实例。应用、数据库、迁移容器分别固定命名为 telegram-backup、telegram-backup-postgres、telegram-backup-migrate；Compose 服务仍为 app、postgres、migrate，默认使用项目目录内的 bind mounts。固定容器名不支持同一宿主机并行部署多个实例。应用继续以非 root 用户运行，容器网络命名空间的非特权端口起点设为 80，不增加 Linux capabilities。
 
 - TGB_IMAGE：应用与迁移容器共用的镜像，默认 ghcr.io/hctty27/telegram-backup:latest；可用固定 tag 或 digest。
 - TGB_BIND_ADDR：宿主机监听地址（默认 0.0.0.0，可设为 127.0.0.1 限制本机访问）。
@@ -14,7 +14,7 @@
 - TGB_CACHE_GIB / TGB_MIN_FREE_GIB：缓存上限与磁盘保留空间。
 - TGB_GOOGLE_REDIRECT_URI：可选 Google Web OAuth 完整回调 URL。
 
-应用默认数据目录 /var/lib/telegram-backup，Compose 项目 telegram-backup，持久卷 postgres_data、app_data，数据库 telegram_backup。管理接口统一为 /api/，健康检查 /api/health、/api/ready。
+应用默认数据目录 /var/lib/telegram-backup，Compose 项目 telegram-backup，宿主机持久目录 `data/app` → `/var/lib/telegram-backup`、`data/postgres` → `/var/lib/postgresql`（PG18 数据位于 `18/docker`），数据库 telegram_backup。首次部署需按 README 初始化目录及权限；应用以 UID/GID 10001 运行，不允许 Compose 隐式创建 root 所有的应用目录。管理接口统一为 /api/，健康检查 /api/health、/api/ready。
 
 ## Google Drive
 
@@ -32,7 +32,7 @@
 
 ## 数据保护
 
-重命名 Compose 项目和卷名会使用不同的容器/卷命名空间；不会自动迁移旧部署数据。若已有部署，先停止旧服务、备份数据库及应用数据并保留原密钥，再单独制定迁移方案；不要运行 docker compose down -v 删除生产数据。
+旧命名卷不再用于默认部署，不会自动迁移或删除。需要保留历史数据时先停止旧服务、备份数据库及应用数据并保留原密钥，再单独迁移；明确全新部署时初始化空的 data/ 目录即可。`docker compose down` 不会删除直接挂载的 data/，请勿手动删除生产数据。
 
 ## 群组传输控制与队列背压
 

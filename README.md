@@ -6,7 +6,17 @@ Go 自托管 Telegram 媒体备份服务。使用 gotd、PostgreSQL、River、Re
 
 ## 部署
 
-Linux Docker Engine + Docker Compose v2。单应用实例，数据库不对外暴露。
+Linux Docker Engine + Docker Compose v2。单应用实例，数据库不对外暴露。默认使用项目目录下的直接挂载（bind mounts）：`data/app` 保存应用数据及下载缓存，`data/postgres` 保存 PostgreSQL 18 数据（实际数据库文件位于 `data/postgres/18/docker`）。两者均不会提交到 Git 或进入镜像构建上下文。
+
+首次启动前在 Compose 文件所在目录执行以下命令（root 用户可省略 sudo）。应用保持 UID/GID 10001 非 root 运行，因此必须预先创建具有正确权限的目录：
+
+```sh
+mkdir -p data
+sudo install -d -m 0700 -o 10001 -g 10001 data/app
+sudo install -d -m 0755 data/postgres
+```
+
+PostgreSQL 官方镜像负责初始化并保护其数据库子目录。不要递归放宽数据目录权限。
 
 ```sh
 umask 077
@@ -16,7 +26,7 @@ docker compose up -d --no-build
 docker compose ps
 ```
 
-密钥初始化命令仅适用于首次安装；若 .env 已存在，不要覆盖，应保留原密钥。默认宿主机监听 0.0.0.0:8080，可通过服务器 IP 访问。通过 .env 中的 `TGB_BIND_ADDR` 和 `TGB_PORT` 自定义监听地址及宿主机端口；容器内部 HTTP 端口为 80（默认宿主机映射 8080:80）。固定容器名为 `telegram-backup`（应用）、`telegram-backup-postgres`（数据库）、`telegram-backup-migrate`（一次性迁移任务）。Compose 项目名、服务名和数据卷名保持不变；每台宿主机仅支持一套使用这些固定名称的部署。公网访问请限制防火墙来源并使用可信 HTTPS 反向代理，避免明文传输管理令牌；仅代理访问时可将 TGB_BIND_ADDR 设为 127.0.0.1。使用 .env 中的管理令牌登录。后台会话默认有效 30 天（TGB_ADMIN_SESSION_DAYS，1–90 天），刷新和服务重启后保留，退出立即撤销。默认 Cookie 仅通过 HTTPS 发送；可信本地 HTTP 或 SSH 隧道访问可在 .env 显式设置 TGB_ADMIN_COOKIE_SECURE=false，禁止明文公网登录。升级后需要重新登录一次，原 Bearer API 仍兼容。保留并安全备份数据库、加密密钥和应用卷；不要运行 `docker compose down -v` 清理生产环境。
+密钥初始化命令仅适用于首次安装；若 .env 已存在，不要覆盖，应保留原密钥。默认宿主机监听 0.0.0.0:8080，可通过服务器 IP 访问。通过 .env 中的 `TGB_BIND_ADDR` 和 `TGB_PORT` 自定义监听地址及宿主机端口；容器内部 HTTP 端口为 80（默认宿主机映射 8080:80）。固定容器名为 `telegram-backup`（应用）、`telegram-backup-postgres`（数据库）、`telegram-backup-migrate`（一次性迁移任务）。Compose 项目名、服务名保持不变；每台宿主机仅支持一套使用这些固定名称的部署。公网访问请限制防火墙来源并使用可信 HTTPS 反向代理，避免明文传输管理令牌；仅代理访问时可将 TGB_BIND_ADDR 设为 127.0.0.1。使用 .env 中的管理令牌登录。后台会话默认有效 30 天（TGB_ADMIN_SESSION_DAYS，1–90 天），刷新和服务重启后保留，退出立即撤销。默认 Cookie 仅通过 HTTPS 发送；可信本地 HTTP 或 SSH 隧道访问可在 .env 显式设置 TGB_ADMIN_COOKIE_SECURE=false，禁止明文公网登录。升级后需要重新登录一次，原 Bearer API 仍兼容。保留并安全备份数据库、加密密钥和 `data/app`；不要删除生产数据目录。
 
 1. 添加 Telegram API ID / Hash，选择二维码或国际区号手机号验证码登录，并完成可选的 2FA。Telegram 决定站内验证码、短信或电话渠道；不保证短信，官方客户端专属挑战及邮箱设置流程请改用扫码。验证码重发受 Telegram next_type/timeout 和本地次数限制，单次授权最长五分钟。请通过 HTTPS 或可信本地隧道输入敏感凭据。
 2. 配置 Google Drive。支持桌面 OAuth Token 导入；直接网页授权需自己的 Web OAuth Client、Drive API 和精确的 HTTPS 回调 `TGB_GOOGLE_REDIRECT_URI`。
@@ -31,7 +41,11 @@ docker compose ps
 
 默认使用 `ghcr.io/hctty27/telegram-backup:latest`，无需在服务器编译。先确认 [Actions](https://github.com/hctty27/telegram-backup/actions) 发布任务通过。首次创建的 GHCR 包可能是私有的，仓库管理员需要在 Package settings 将其设为 Public 才能匿名拉取；私有部署可使用具备 read:packages 的凭据执行 docker login ghcr.io。不要提交令牌。
 
-已有部署更新（保留 .env 与数据卷）：先确认包含容器端口变更的镜像已经发布，再更新 Compose 文件并拉取对应镜像，避免新端口映射与旧镜像不匹配。若使用 Docker 内部网络的反向代理，将应用上游改为 `app:80`（或 `telegram-backup:80`）；宿主机 8080 上游不变。
+已有目录挂载部署更新（保留 .env 与 data/）：
+
+旧版命名卷不会自动迁移至 `data/`。如需保留旧数据，先停止服务、备份旧卷与密钥并单独迁移；如明确要全新开始，先停止旧部署，再按首次启动命令创建空目录并更新。旧卷不会被自动删除；新数据库需要重新授权和配置备份。普通更新不要删除 `data/`。
+
+先确认包含容器端口变更的镜像已经发布，再更新 Compose 文件并拉取对应镜像，避免新端口映射与旧镜像不匹配。若使用 Docker 内部网络的反向代理，将应用上游改为 `app:80`（或 `telegram-backup:80`）；宿主机 8080 上游不变。
 
 ```sh
 git pull --ff-only origin main
