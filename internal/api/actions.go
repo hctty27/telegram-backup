@@ -293,14 +293,14 @@ func(a *Actions)Routes(r chi.Router){
   if stopped{http.Error(w,"restart backup before retrying cancelled tasks",409);return}
   var state string;var cancelled,enqueued bool
   if err=tx.QueryRow(r.Context(),"SELECT state,cancelled_at IS NOT NULL,download_enqueued FROM media_files WHERE id=$1 FOR UPDATE",id).Scan(&state,&cancelled,&enqueued);err!=nil||state=="completed"||state=="blocked"{fail(w);return}
-  if cancelled{
-   var active bool
-   if err=tx.QueryRow(r.Context(),`SELECT EXISTS(SELECT 1 FROM river_job j
-    WHERE j.state IN ('available','pending','running','retryable','scheduled')
-    AND ((j.kind='media_download' AND j.args->>'media_id'=$1::bigint::text)
-    OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id'))))`,id).Scan(&active);err!=nil{fail(w);return}
-   if active{http.Error(w,"cancellation still pending",409);return}
-  }
+  // Prevent retry of an earlier discarded job while a newer stage or
+  // retry is already active. The media lock serializes stage handoffs.
+  var active bool
+  if err=tx.QueryRow(r.Context(),`SELECT EXISTS(SELECT 1 FROM river_job j
+   WHERE j.state IN ('available','pending','running','retryable','scheduled')
+   AND ((j.kind IN ('media_download','media_cleanup') AND j.args->>'media_id'=$1::bigint::text)
+   OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id'))))`,id).Scan(&active);err!=nil{fail(w);return}
+  if active{http.Error(w,"task still active",409);return}
   if cancelled&&!enqueued&&state=="discovered"{
    if _,err=tx.Exec(r.Context(),"UPDATE media_files SET cancelled_at=NULL,updated_at=now() WHERE id=$1",id);err!=nil{fail(w);return}
    if tx.Commit(r.Context())!=nil{fail(w);return};reply(w,map[string]bool{"ok":true});return
@@ -311,9 +311,11 @@ func(a *Actions)Routes(r chi.Router){
   OR ($2 IN ('downloaded','uploading','verifying') AND j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.state<>'verified' AND p.id::text=j.args->>'replica_id'))
   OR ($2='cleanup_pending' AND j.kind='media_cleanup' AND j.args->>'media_id'=$1::bigint::text))
   ORDER BY j.id DESC LIMIT 1 FOR UPDATE`,id,state).Scan(&jobID)
-  if errors.Is(err,pgx.ErrNoRows)&&cancelled{
-   // River may have expired the old cancelled job. Recreate the stage from
-   // durable business state, not from the lifetime of a queue record.
+  if errors.Is(err,pgx.ErrNoRows)&&(cancelled||enqueued){
+   // River may have expired a terminal job. Recreate the pending stage
+   // from durable business state rather than the lifetime of a queue row.
+   // An ordinary discovered item that has never been admitted stays under
+   // normal scheduler control.
    switch state{
    case "discovered","downloading","retry_wait":
     if err=queue.EnqueueTx(r.Context(),a.Engine.Jobs,tx,queue.DownloadArgs{MediaID:id});err!=nil{fail(w);return}
@@ -324,7 +326,9 @@ func(a *Actions)Routes(r chi.Router){
     for rows.Next(){var replica int64;if err=rows.Scan(&replica);err!=nil{rows.Close();fail(w);return};ids=append(ids,replica)}
     err=rows.Err();rows.Close();if err!=nil||len(ids)==0{fail(w);return}
     for _,replica:=range ids{if err=queue.EnqueueTx(r.Context(),a.Engine.Jobs,tx,queue.UploadArgs{ReplicaID:replica});err!=nil{fail(w);return}}
-   default:http.Error(w,"cancelled stage cannot be retried",409);return
+   case "cleanup_pending":
+    if err=queue.EnqueueTx(r.Context(),a.Engine.Jobs,tx,queue.CleanupArgs{MediaID:id});err!=nil{fail(w);return}
+   default:http.Error(w,"stage cannot be retried",409);return
    }
    if _,err=tx.Exec(r.Context(),"UPDATE media_files SET cancelled_at=NULL,updated_at=now() WHERE id=$1",id);err!=nil{fail(w);return}
    if tx.Commit(r.Context())!=nil{fail(w);return};reply(w,map[string]bool{"ok":true});return
