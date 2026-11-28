@@ -11,6 +11,7 @@ import(
 
  "github.com/go-chi/chi/v5"
  "github.com/hctty27/telegram-backup/internal/backup"
+ "github.com/hctty27/telegram-backup/internal/queue"
  "github.com/hctty27/telegram-backup/internal/storage"
  "github.com/hctty27/telegram-backup/internal/telegram"
  "github.com/jackc/pgx/v5"
@@ -203,6 +204,24 @@ func(a *Actions)Routes(r chi.Router){
   OR ($2 IN ('downloaded','uploading','verifying') AND j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.state<>'verified' AND p.id::text=j.args->>'replica_id'))
   OR ($2='cleanup_pending' AND j.kind='media_cleanup' AND j.args->>'media_id'=$1::text))
   ORDER BY j.id DESC LIMIT 1 FOR UPDATE`,id,state).Scan(&jobID)
+  if errors.Is(err,pgx.ErrNoRows)&&cancelled{
+   // River may have expired the old cancelled job. Recreate the stage from
+   // durable business state, not from the lifetime of a queue record.
+   switch state{
+   case "discovered","downloading","retry_wait":
+    if err=queue.EnqueueTx(r.Context(),a.Engine.Jobs,tx,queue.DownloadArgs{MediaID:id});err!=nil{fail(w);return}
+    if _,err=tx.Exec(r.Context(),"UPDATE media_files SET download_enqueued=true WHERE id=$1",id);err!=nil{fail(w);return}
+   case "downloaded","uploading","verifying":
+    rows,err:=tx.Query(r.Context(),"SELECT id FROM media_replicas WHERE media_id=$1 AND state<>'verified'",id);if err!=nil{fail(w);return}
+    var ids []int64
+    for rows.Next(){var replica int64;if err=rows.Scan(&replica);err!=nil{rows.Close();fail(w);return};ids=append(ids,replica)}
+    err=rows.Err();rows.Close();if err!=nil||len(ids)==0{fail(w);return}
+    for _,replica:=range ids{if err=queue.EnqueueTx(r.Context(),a.Engine.Jobs,tx,queue.UploadArgs{ReplicaID:replica});err!=nil{fail(w);return}}
+   default:http.Error(w,"cancelled stage cannot be retried",409);return
+   }
+   if _,err=tx.Exec(r.Context(),"UPDATE media_files SET cancelled_at=NULL,updated_at=now() WHERE id=$1",id);err!=nil{fail(w);return}
+   if tx.Commit(r.Context())!=nil{fail(w);return};reply(w,map[string]bool{"ok":true});return
+  }
   if err!=nil{http.Error(w,"no discarded job to retry",409);return}
   if _,err=a.Engine.Jobs.JobRetryTx(r.Context(),tx,jobID);err!=nil{fail(w);return}
   if cancelled{if _,err=tx.Exec(r.Context(),"UPDATE media_files SET cancelled_at=NULL,updated_at=now() WHERE id=$1",id);err!=nil{fail(w);return}}
