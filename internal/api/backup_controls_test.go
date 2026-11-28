@@ -51,7 +51,10 @@ func TestBackupStopAndRetryDatabase(t *testing.T){
  part:=filepath.Join(root,strconv.FormatInt(media,10)+".resume.part")
  if err=os.WriteFile(part,[]byte("abc"),0600);err!=nil{t.Fatal(err)}
  post(taskPath+"/discard-partial",`{"confirm":true}`,409)
+ var desired string
+ if err=pool.QueryRow(ctx,"SELECT desired_state FROM backup_policies WHERE chat_id=$1",chat).Scan(&desired);err!=nil||desired!="running"{t.Fatalf("initial desired state: %s %v",desired,err)}
  post(chatPath+"/stop","",200)
+ if err=pool.QueryRow(ctx,"SELECT desired_state FROM backup_policies WHERE chat_id=$1",chat).Scan(&desired);err!=nil||desired!="stopped"{t.Fatalf("stopped desired state: %s %v",desired,err)}
  var stopped,cancelled,enabled bool
  var jobState string
  if err=pool.QueryRow(ctx,"SELECT stopped_at IS NOT NULL,enabled FROM backup_policies WHERE chat_id=$1",chat).Scan(&stopped,&enabled);err!=nil||!stopped||enabled{t.Fatalf("stop state: %v %v %v",stopped,enabled,err)}
@@ -66,4 +69,24 @@ func TestBackupStopAndRetryDatabase(t *testing.T){
  if err=pool.QueryRow(ctx,"SELECT cancelled_at IS NOT NULL FROM media_files WHERE id=$1",media).Scan(&cancelled);err!=nil||!cancelled{t.Fatalf("restart revived cancelled media: %v %v",cancelled,err)}
  post(taskPath+"/retry","",200)
  if err=pool.QueryRow(ctx,"SELECT cancelled_at IS NOT NULL FROM media_files WHERE id=$1",media).Scan(&cancelled);err!=nil||cancelled{t.Fatalf("retry did not clear cancellation: %v %v",cancelled,err)}
+}
+
+func TestAdmissionSettingsDatabase(t *testing.T){
+ url:=os.Getenv("TGB_INTEGRATION_DATABASE_URL")
+ if url==""{t.Skip("disposable integration database not configured")}
+ ctx,cancel:=context.WithTimeout(context.Background(),time.Minute);defer cancel()
+ pool,err:=pgxpool.New(ctx,url);if err!=nil{t.Fatal(err)};defer pool.Close()
+ before,err:=backup.LoadAdmissionSettings(ctx,pool);if err!=nil{t.Fatal(err)}
+ defer func(){if err:=backup.SaveAdmissionSettings(context.Background(),pool,before);err!=nil{t.Error(err)}}()
+ r:=chi.NewRouter();(&Actions{Pool:pool}).Routes(r)
+ for _,tc:=range []struct{body string;status int}{
+  {`{"download_window":8,"chat_download_window":9,"history_priority_age_seconds":300}`,400},
+  {`{"download_window":12,"chat_download_window":6,"history_priority_age_seconds":120}`,200},
+ }{
+  req:=httptest.NewRequest(http.MethodPut,"/settings/admission",strings.NewReader(tc.body)).WithContext(ctx)
+  w:=httptest.NewRecorder();r.ServeHTTP(w,req)
+  if w.Code!=tc.status{t.Fatalf("save: %d %s",w.Code,w.Body.String())}
+ }
+ got,err:=backup.LoadAdmissionSettings(ctx,pool)
+ if err!=nil||got.DownloadWindow!=12||got.ChatDownloadWindow!=6||got.HistoryPriorityAgeSeconds!=120{t.Fatalf("settings: %+v %v",got,err)}
 }
