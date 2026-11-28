@@ -128,7 +128,7 @@ func(e *Engine)Download(ctx context.Context,a queue.DownloadArgs)error{
  var enabled bool
  err:=e.Pool.QueryRow(ctx,`SELECT c.account_id,c.peer_kind,c.peer_id,coalesce(c.access_hash,0),m.telegram_message_id,
  f.attachment_key,coalesce(f.expected_bytes,0),f.state,coalesce(p.download_enabled,true) FROM media_files f JOIN messages m ON m.id=f.message_id
- JOIN telegram_chats c ON c.id=m.chat_id LEFT JOIN backup_policies p ON p.chat_id=c.id WHERE f.id=$1`,a.MediaID).Scan(&account,&kind,&peerID,&hash,&msgID,&key,&expected,&state,&enabled)
+ JOIN telegram_chats c ON c.id=m.chat_id LEFT JOIN backup_policies p ON p.chat_id=c.id WHERE f.id=$1 AND f.cancelled_at IS NULL`,a.MediaID).Scan(&account,&kind,&peerID,&hash,&msgID,&key,&expected,&state,&enabled)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
  if state!="discovered"&&state!="downloading"&&state!="retry_wait"{return nil}
  if err=transferPaused(enabled);err!=nil{return err}
@@ -174,7 +174,7 @@ func(e *Engine)Upload(ctx context.Context,a queue.UploadArgs)error{
  var local,remote,key,state string
  var enabled bool
  err:=e.Pool.QueryRow(ctx,`SELECT f.id,coalesce(f.expected_bytes,0),coalesce(f.local_path,''),r.name,p.remote_path,p.state,coalesce(b.upload_enabled,true)
- FROM media_replicas p JOIN media_files f ON f.id=p.media_id JOIN messages m ON m.id=f.message_id LEFT JOIN backup_policies b ON b.chat_id=m.chat_id JOIN storage_remotes r ON r.id=p.remote_id WHERE p.id=$1`,a.ReplicaID).Scan(&media,&expected,&local,&remote,&key,&state,&enabled)
+ FROM media_replicas p JOIN media_files f ON f.id=p.media_id JOIN messages m ON m.id=f.message_id LEFT JOIN backup_policies b ON b.chat_id=m.chat_id JOIN storage_remotes r ON r.id=p.remote_id WHERE p.id=$1 AND f.cancelled_at IS NULL`,a.ReplicaID).Scan(&media,&expected,&local,&remote,&key,&state,&enabled)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err};if state=="verified"{return nil}
  if err=transferPaused(enabled);err!=nil{return err}
  if local!=filepath.Join(e.Root,fmt.Sprintf("%d.media",media)){return errors.New("unexpected staging path")}
