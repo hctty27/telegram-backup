@@ -17,6 +17,7 @@ import (
 
 type Media struct{
  MessageID int
+ GroupedID int64
  Date time.Time
  Key,Name,MIME string
  Size int64
@@ -46,7 +47,7 @@ func(s *Service)ImportChats(ctx context.Context,account int64)(int,error){
 func extract(e messages.Elem)(Media,bool){
  msg,ok:=e.Msg.(*tg.Message);if !ok{return Media{},false}
  file,ok:=e.File();if !ok{return Media{},false}
- m:=Media{MessageID:msg.ID,Date:time.Unix(int64(msg.Date),0).UTC(),Name:file.Name,MIME:file.MIMEType}
+ m:=Media{MessageID:msg.ID,GroupedID:msg.GroupedID,Date:time.Unix(int64(msg.Date),0).UTC(),Name:file.Name,MIME:file.MIMEType}
  switch loc:=file.Location.(type){
  case *tg.InputDocumentFileLocation:
   doc,ok:=e.Document();if !ok{return Media{},false}

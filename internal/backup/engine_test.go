@@ -6,6 +6,7 @@ import(
  "encoding/hex"
  "io"
  "os"
+ "path"
  "strings"
  "testing"
  "time"
@@ -89,4 +90,17 @@ func TestDurablePipeline(t *testing.T){
  if err=e.Cleanup(ctx,queue.CleanupArgs{MediaID:media});err!=nil{t.Fatal(err)}
  if _,err=os.Stat(local);!os.IsNotExist(err){t.Fatal("local file not removed after verification")}
  if err=pool.QueryRow(ctx,"SELECT state FROM media_files WHERE id=$1",media).Scan(&state);err!=nil||state!="completed"{t.Fatalf("cleanup: %s %v",state,err)}
+ // Discover an album across two transactions and midnight, after labels change.
+ album:=event;album.Media.MessageID=43;album.Media.GroupedID=900;album.Media.Date=time.Date(2026,11,28,15,59,59,0,time.UTC)
+ if err=e.IngestLive(ctx,album);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"UPDATE telegram_chats SET title='renamed' WHERE id=$1",chat);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"UPDATE telegram_accounts SET display_name='renamed' WHERE id=$1",account);err!=nil{t.Fatal(err)}
+ album.Media.MessageID=44;album.Media.Date=album.Media.Date.Add(2*time.Second)
+ if err=e.IngestLive(ctx,album);err!=nil{t.Fatal(err)}
+ if err=e.IngestLive(ctx,album);err!=nil{t.Fatal(err)}
+ var first,second string
+ query:=`SELECT p.remote_path FROM media_replicas p JOIN media_files f ON f.id=p.media_id JOIN messages m ON m.id=f.message_id WHERE m.chat_id=$1 AND m.telegram_message_id=$2`
+ if err=pool.QueryRow(ctx,query,chat,43).Scan(&first);err!=nil{t.Fatal(err)}
+ if err=pool.QueryRow(ctx,query,chat,44).Scan(&second);err!=nil{t.Fatal(err)}
+ if path.Dir(first)!=path.Dir(second)||!strings.Contains(first,"/2026-11-28/235959_album_900/")||first==second||strings.Contains(second,"renamed"){t.Fatalf("album paths: %q %q",first,second)}
 }
