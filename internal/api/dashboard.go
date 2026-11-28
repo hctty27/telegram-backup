@@ -47,6 +47,11 @@ func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional
    (SELECT id::text,display_name,enabled,created_at FROM telegram_accounts ORDER BY id DESC LIMIT 100)x`))
   r.Get("/chats",jsonQuery(pool,`SELECT coalesce(json_agg(x),'[]'::json) FROM
    (SELECT c.id::text,c.title,c.peer_kind,c.enabled,p.remote_id::text,p.scan_interval_seconds,p.download_enabled,p.upload_enabled,p.stopped_at,p.desired_state,p.backup_mode,p.boundary_message_id,p.media_mask,
+ (p.desired_state='paused' AND EXISTS(
+ SELECT 1 FROM media_files pf JOIN messages pm ON pm.id=pf.message_id JOIN river_job pj ON
+ ((pj.kind='media_download' AND pj.args->>'media_id'=pf.id::text) OR
+ (pj.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas pr WHERE pr.media_id=pf.id AND pr.id::text=pj.args->>'replica_id')))
+ WHERE pm.chat_id=c.id AND pj.state='running')) AS pause_pending,
  (p.backup_mode='history' AND EXISTS(SELECT 1 FROM sync_checkpoints sc WHERE sc.chat_id=c.id AND sc.history_complete)) AS history_scan_complete,
  (p.backup_mode='history' AND EXISTS(SELECT 1 FROM sync_checkpoints sc WHERE sc.chat_id=c.id AND sc.history_complete)
  AND NOT EXISTS(SELECT 1 FROM media_files hf JOIN messages hm ON hm.id=hf.message_id WHERE hm.chat_id=c.id AND hf.state<>'completed')) AS history_backup_complete,
