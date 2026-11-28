@@ -141,9 +141,10 @@ func(a *Actions)Routes(r chi.Router){
   tx,err:=a.Pool.Begin(r.Context());if err!=nil{fail(w);return};defer tx.Rollback(r.Context())
   var chatLocked int64
   if err=tx.QueryRow(r.Context(),"SELECT id FROM telegram_chats WHERE id=$1 FOR UPDATE",id).Scan(&chatLocked);err!=nil{fail(w);return}
-  var existing int64;var existingMode string
-  err=tx.QueryRow(r.Context(),"SELECT remote_id,backup_mode FROM backup_policies WHERE chat_id=$1 FOR UPDATE",id).Scan(&existing,&existingMode)
+  var existing int64;var existingMode string;var stopped bool
+  err=tx.QueryRow(r.Context(),"SELECT remote_id,backup_mode,stopped_at IS NOT NULL FROM backup_policies WHERE chat_id=$1 FOR UPDATE",id).Scan(&existing,&existingMode,&stopped)
   if err!=nil&&!errors.Is(err,pgx.ErrNoRows){fail(w);return}
+  if stopped{http.Error(w,"restart stopped backup via backup-state before replacing policy",409);return}
   if existing!=0&&existing!=remote{http.Error(w,"destination is immutable for an existing backup policy",409);return}
   if existing!=0&&req.Mode!=""&&req.Mode!=existingMode{http.Error(w,"backup scope is immutable for an existing policy",409);return}
   if existing==0&&(req.Mode=="new"||req.Mode=="history")&&boundary==nil{http.Error(w,"backup boundary unavailable",409);return}
@@ -244,7 +245,11 @@ func(a *Actions)Routes(r chi.Router){
   tx,err:=a.Pool.Begin(ctx);if err!=nil{fail(w);return};defer tx.Rollback(ctx)
   var state string;var cancelled bool
   if err=tx.QueryRow(ctx,"SELECT state,cancelled_at IS NOT NULL FROM media_files WHERE id=$1 FOR UPDATE",id).Scan(&state,&cancelled);err!=nil{fail(w);return}
-  if cancelled{reply(w,map[string]bool{"ok":true});return}
+  if cancelled{
+   var pending bool
+   if err=tx.QueryRow(ctx,`SELECT EXISTS(SELECT 1 FROM river_job j WHERE j.state IN ('available','pending','running','retryable','scheduled') AND ((j.kind='media_download' AND j.args->>'media_id'=$1::text) OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id'))))`,id).Scan(&pending);err!=nil{fail(w);return}
+   reply(w,map[string]bool{"ok":true,"cancellation_pending":pending});return
+  }
   if state=="completed"||state=="cleanup_pending"||state=="blocked"{http.Error(w,"task cannot be cancelled",409);return}
   running,err:=a.cancelMediaJobs(ctx,tx,id);if err!=nil{fail(w);return}
   if tx.Commit(ctx)!=nil{fail(w);return};reply(w,map[string]bool{"ok":true,"cancellation_pending":running})
@@ -252,6 +257,12 @@ func(a *Actions)Routes(r chi.Router){
  r.Post("/tasks/{id}/retry",func(w http.ResponseWriter,r *http.Request){
   id,err:=idParam(r);if err!=nil{fail(w);return}
   tx,err:=a.Pool.Begin(r.Context());if err!=nil{fail(w);return};defer tx.Rollback(r.Context())
+  // Serialize retry with group stop/restart before locking the media.
+  var chatID int64
+  if err=tx.QueryRow(r.Context(),`SELECT c.id FROM telegram_chats c JOIN messages m ON m.chat_id=c.id JOIN media_files f ON f.message_id=m.id WHERE f.id=$1 FOR UPDATE OF c`,id).Scan(&chatID);err!=nil{fail(w);return}
+  var stopped bool
+  if err=tx.QueryRow(r.Context(),"SELECT stopped_at IS NOT NULL FROM backup_policies WHERE chat_id=$1",chatID).Scan(&stopped);err!=nil{fail(w);return}
+  if stopped{http.Error(w,"restart backup before retrying cancelled tasks",409);return}
   var state string;var cancelled,enqueued bool
   if err=tx.QueryRow(r.Context(),"SELECT state,cancelled_at IS NOT NULL,download_enqueued FROM media_files WHERE id=$1 FOR UPDATE",id).Scan(&state,&cancelled,&enqueued);err!=nil||state=="completed"||state=="blocked"{fail(w);return}
   if cancelled{
