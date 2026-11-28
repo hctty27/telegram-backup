@@ -127,7 +127,7 @@ function Chats({rows}:{rows:Row[]}){
 
 function Tasks({rows}:{rows:Row[]}){
  const [id,setID]=useState(""),[cancelID,setCancelID]=useState(""),[selected,setSelected]=useState<string[]>([]),a=useAction()
- const failed=rows.filter(r=>r.state!=="cancel_requested"&&(r.state==="cancelled"||r.queue_state==="discarded"||r.queue_state==="cancelled"))
+ const failed=rows.filter(r=>r.can_retry===true||(r.can_retry==null&&r.state!=="cancel_requested"&&r.state!=="blocked"&&(r.state==="cancelled"||r.state==="failed"||r.queue_state==="discarded"||r.queue_state==="cancelled")))
  const cancellable=rows.filter(r=>["discovered","downloading","downloaded","uploading","verifying","retry_wait","failed"].includes(String(r.state)))
  const ids=failed.map(r=>String(r.id)),chosen=selected.filter(i=>ids.includes(i)),limit=50
  const discardable=failed.filter(r=>r.state==="cancelled"&&r.can_discard_partial===true)
