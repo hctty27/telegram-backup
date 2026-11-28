@@ -120,6 +120,7 @@ func(a *Actions)Routes(r chi.Router){
   SELECT c.id,s.id,$3,$4,coalesce($5::boolean,true),coalesce($6::boolean,true) FROM telegram_chats c JOIN telegram_accounts a ON a.id=c.account_id
   CROSS JOIN storage_remotes s WHERE c.id=$1 AND s.id=$2 AND a.enabled AND s.enabled
   ON CONFLICT(chat_id) DO UPDATE SET enabled=EXCLUDED.enabled,scan_interval_seconds=EXCLUDED.scan_interval_seconds,
+  stopped_at=CASE WHEN EXCLUDED.enabled THEN NULL ELSE backup_policies.stopped_at END,
   download_enabled=coalesce($5::boolean,backup_policies.download_enabled),upload_enabled=coalesce($6::boolean,backup_policies.upload_enabled)`,id,remote,req.Enabled,req.Interval,req.DownloadEnabled,req.UploadEnabled)
   if err!=nil||tag.RowsAffected()!=1{fail(w);return}
   if _,err=tx.Exec(r.Context(),"UPDATE telegram_chats SET enabled=$2 WHERE id=$1",id,req.Enabled);err!=nil{fail(w);return}
@@ -135,6 +136,14 @@ func(a *Actions)Routes(r chi.Router){
   tx,err:=a.Pool.Begin(ctx);if err!=nil{fail(w);return};defer tx.Rollback(ctx)
   var locked int64
   if err=tx.QueryRow(ctx,"SELECT id FROM telegram_chats WHERE id=$1 FOR UPDATE",id).Scan(&locked);err!=nil{fail(w);return}
+  if *req.Running{
+   var pending bool
+   if err=tx.QueryRow(ctx,`SELECT EXISTS(SELECT 1 FROM backup_policies p JOIN messages m ON m.chat_id=p.chat_id JOIN media_files f ON f.message_id=m.id
+    JOIN river_job j ON ((j.kind='media_download' AND j.args->>'media_id'=f.id::text) OR
+     (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas rp WHERE rp.media_id=f.id AND rp.id::text=j.args->>'replica_id')))
+    WHERE p.chat_id=$1 AND p.stopped_at IS NOT NULL AND f.cancelled_at IS NOT NULL AND j.state IN ('available','pending','running','retryable','scheduled'))`,id).Scan(&pending);err!=nil{fail(w);return}
+   if pending{http.Error(w,"group cancellation still pending",409);return}
+  }
   tag,err:=tx.Exec(ctx,`UPDATE backup_policies p SET enabled=$2,download_enabled=$2,upload_enabled=$2,stopped_at=CASE WHEN $2 THEN NULL ELSE p.stopped_at END
    WHERE p.chat_id=$1 AND (NOT $2 OR EXISTS(SELECT 1 FROM telegram_chats c
    JOIN telegram_accounts a ON a.id=c.account_id JOIN storage_remotes s ON s.id=p.remote_id
