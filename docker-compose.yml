@@ -28,6 +28,8 @@ services:
     environment:
       TGB_DATABASE_URL: postgres://telegram_backup:${TGB_DB_PASSWORD}@postgres:5432/telegram_backup?sslmode=disable
       TGB_ADMIN_TOKEN: ${TGB_ADMIN_TOKEN:?set TGB_ADMIN_TOKEN}
+      TGB_ADMIN_SESSION_DAYS: ${TGB_ADMIN_SESSION_DAYS:-30}
+      TGB_ADMIN_COOKIE_SECURE: ${TGB_ADMIN_COOKIE_SECURE:-true}
       TGB_ENCRYPTION_KEY: ${TGB_ENCRYPTION_KEY:?set TGB_ENCRYPTION_KEY}
       TGB_ENABLE_WORKERS: ${TGB_ENABLE_WORKERS:-true}
       TGB_CACHE_GIB: ${TGB_CACHE_GIB:-10}
