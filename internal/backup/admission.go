@@ -12,6 +12,9 @@ import (
 const (
  HistoryHighWater = 500
  HistoryLowWater = 200
+ DownloadWindow = 8
+ ChatDownloadWindow = 4
+ HistoryPriorityAgeSeconds = 300
 )
 
 // The application owns these job kinds and numeric JSON IDs. Count only
@@ -30,17 +33,23 @@ const activeJobsSQL = `SELECT j.id,j.kind,j.state,f.id AS media_id,m.chat_id
 // insert jobs directly, so live events can be stored without overflowing River.
 // The single scheduler owns admission; existing jobs survive upgrades and pauses.
 func(e *Engine) admit(ctx context.Context,tx pgx.Tx)error{
+ // Keep the download queue shallow: deferred discoveries are durable, so
+ // old history need not occupy hundreds of River download slots.
  rows,err:=tx.Query(ctx,`WITH active AS (`+activeJobsSQL+`),
- counts AS (SELECT chat_id,count(DISTINCT media_id) AS n FROM active GROUP BY chat_id),
+ counts AS (SELECT chat_id,count(DISTINCT media_id) AS n,
+ count(DISTINCT media_id) FILTER(WHERE kind='media_download') AS downloads FROM active GROUP BY chat_id),
+ global_capacity AS (SELECT greatest(0,$2-count(DISTINCT a.media_id)) AS n FROM active a
+ JOIN backup_policies p ON p.chat_id=a.chat_id WHERE a.kind='media_download' AND p.download_enabled),
  candidates AS (
- SELECT f.id,m.chat_id,row_number() OVER(PARTITION BY m.chat_id ORDER BY f.id) AS rn
+ SELECT f.id,m.chat_id,row_number() OVER(PARTITION BY m.chat_id ORDER BY
+ CASE WHEN f.discovered_live OR f.created_at<=now()-make_interval(secs=>$4) THEN 0 ELSE 1 END,f.id) AS rn
  FROM media_files f JOIN messages m ON m.id=f.message_id
  JOIN backup_policies p ON p.chat_id=m.chat_id
  WHERE NOT f.download_enqueued AND f.state='discovered' AND f.cancelled_at IS NULL AND p.download_enabled
  )
  SELECT c.id FROM candidates c LEFT JOIN counts a ON a.chat_id=c.chat_id
- WHERE c.rn<=greatest(0,$1-coalesce(a.n,0))
- ORDER BY c.rn,c.id LIMIT $1`,HistoryHighWater)
+ WHERE c.rn<=greatest(0,least($1-coalesce(a.n,0),$3-coalesce(a.downloads,0)))
+ ORDER BY c.rn,coalesce(a.downloads,0),c.id LIMIT (SELECT n FROM global_capacity)`,HistoryHighWater,DownloadWindow,ChatDownloadWindow,HistoryPriorityAgeSeconds)
  if err!=nil{return err}
  var ids []int64
  for rows.Next(){var id int64;if err=rows.Scan(&id);err!=nil{rows.Close();return err};ids=append(ids,id)}
