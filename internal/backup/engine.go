@@ -212,7 +212,8 @@ func(e *Engine)ingest(ctx context.Context,tx pgx.Tx,chatID,account int64,kind st
   VALUES($1,$2,$3,$4,$5,$6,CASE WHEN $6='blocked' THEN 'unknown size or exceeds staging quota' END)
   ON CONFLICT(message_id,attachment_key) DO NOTHING RETURNING id`,message,m.Key,safeName(m.Name),m.MIME,size,state).Scan(&media)
   if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
-  key:=fmt.Sprintf("TelegramBackup/%d/%s-%d/%s/%d-%d-%s",account,kind,peerID,m.Date.Format("2006/01"),m.MessageID,media,safeName(m.Name))
+  directory,err:=archiveDirectory(ctx,tx,chatID,account,kind,peerID,m);if err!=nil{return err}
+  key:=fmt.Sprintf("%s/%d-%d-%s",directory,m.MessageID,media,safeName(m.Name))
   err=tx.QueryRow(ctx,`INSERT INTO media_replicas(media_id,remote_id,remote_path) VALUES($1,$2,$3) RETURNING id`,media,remote,key).Scan(&replica)
   if err!=nil{return err}
   if state=="discovered"{if err=queue.EnqueueTx(ctx,e.Jobs,tx,queue.DownloadArgs{MediaID:media});err!=nil{return err}}
