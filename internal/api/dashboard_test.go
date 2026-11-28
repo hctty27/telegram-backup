@@ -61,6 +61,16 @@ func TestMediaPaginationDatabase(t *testing.T){
  pool,err:=pgxpool.New(context.Background(),url);if err!=nil{t.Fatal(err)};defer pool.Close()
  handler:=mediaPageQuery(pool,`SELECT f.id::text, 'file-'||f.id AS filename,'example group' AS chat_title,
  CASE WHEN f.id%2=0 THEN 'completed' ELSE 'failed' END AS state FROM generate_series(1,125) AS f(id)`)
+ // Exercise the shared record query independently of media column names.
+ groups:=recordPageQuery(pool,`SELECT id::text,'group-'||id AS title,id%2=0 AS enabled FROM generate_series(1,125) AS g(id)`,"title","enabled::text")
+ w:=httptest.NewRecorder();groups.ServeHTTP(w,httptest.NewRequest(http.MethodGet,"/api/chats?limit=25&search=group-1&state=true",nil))
+ var result struct{Rows []struct{ID string `json:"id"`};Total int}
+ if w.Code!=200||json.Unmarshal(w.Body.Bytes(),&result)!=nil||result.Total!=18||len(result.Rows)!=18||result.Rows[0].ID!="124"{t.Fatalf("group filtering: %d %s",w.Code,w.Body.String())}
+ w=httptest.NewRecorder();groups.ServeHTTP(w,httptest.NewRequest(http.MethodGet,"/api/chats?limit=25&offset=100",nil))
+ if w.Code!=200||json.Unmarshal(w.Body.Bytes(),&result)!=nil||result.Total!=125||len(result.Rows)!=25||result.Rows[0].ID!="25"{t.Fatalf("group pagination: %d %s",w.Code,w.Body.String())}
+ w=httptest.NewRecorder();groups.ServeHTTP(w,httptest.NewRequest(http.MethodGet,"/api/chats",nil))
+ var legacy []struct{ID string `json:"id"`}
+ if w.Code!=200||json.Unmarshal(w.Body.Bytes(),&legacy)!=nil||len(legacy)!=100||legacy[0].ID!="125"{t.Fatalf("legacy group response: %d %s",w.Code,w.Body.String())}
  type row struct{ID string `json:"id"`}
  for _,tc:=range []struct{query,first string;total,n int}{
   {"limit=25&offset=100","25",125,25},
