@@ -25,3 +25,9 @@ button{cursor:pointer}button:disabled{cursor:not-allowed;opacity:.55}button:focu
 .admin-card select{min-width:0;width:100%;max-width:100%}
 .admin-card form{min-width:0}
 .admin-card .login-qr{max-width:100%;width:256px;height:auto}
+
+/* Compact, keyboard-accessible record tools shared across desktop and mobile. */
+.record-control{min-height:40px;max-width:100%;border:1px solid var(--border);border-radius:8px;background:var(--card);color:var(--foreground);padding:8px 12px;font-size:14px;line-height:20px}
+.record-control:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.record-control:not(:disabled):is(button):hover{background:var(--background)}
+@media(max-width:767px){.record-control{min-height:44px}input.record-control,select.record-control{font-size:16px}}
