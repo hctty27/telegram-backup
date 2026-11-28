@@ -247,7 +247,7 @@ func(a *Actions)Routes(r chi.Router){
   if err=tx.QueryRow(ctx,"SELECT state,cancelled_at IS NOT NULL FROM media_files WHERE id=$1 FOR UPDATE",id).Scan(&state,&cancelled);err!=nil{fail(w);return}
   if cancelled{
    var pending bool
-   if err=tx.QueryRow(ctx,`SELECT EXISTS(SELECT 1 FROM river_job j WHERE j.state IN ('available','pending','running','retryable','scheduled') AND ((j.kind='media_download' AND j.args->>'media_id'=$1::text) OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id'))))`,id).Scan(&pending);err!=nil{fail(w);return}
+   if err=tx.QueryRow(ctx,`SELECT EXISTS(SELECT 1 FROM river_job j WHERE j.state IN ('available','pending','running','retryable','scheduled') AND ((j.kind='media_download' AND j.args->>'media_id'=$1::bigint::text) OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id'))))`,id).Scan(&pending);err!=nil{fail(w);return}
    reply(w,map[string]bool{"ok":true,"cancellation_pending":pending});return
   }
   if state=="completed"||state=="cleanup_pending"||state=="blocked"{http.Error(w,"task cannot be cancelled",409);return}
@@ -269,7 +269,7 @@ func(a *Actions)Routes(r chi.Router){
    var active bool
    if err=tx.QueryRow(r.Context(),`SELECT EXISTS(SELECT 1 FROM river_job j
     WHERE j.state IN ('available','pending','running','retryable','scheduled')
-    AND ((j.kind='media_download' AND j.args->>'media_id'=$1::text)
+    AND ((j.kind='media_download' AND j.args->>'media_id'=$1::bigint::text)
     OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id'))))`,id).Scan(&active);err!=nil{fail(w);return}
    if active{http.Error(w,"cancellation still pending",409);return}
   }
@@ -279,9 +279,9 @@ func(a *Actions)Routes(r chi.Router){
   }
   var jobID int64
   err=tx.QueryRow(r.Context(),`SELECT j.id FROM river_job j WHERE j.state IN ('discarded','cancelled')
-  AND (($2 IN ('discovered','downloading','retry_wait') AND j.kind='media_download' AND j.args->>'media_id'=$1::text)
+  AND (($2 IN ('discovered','downloading','retry_wait') AND j.kind='media_download' AND j.args->>'media_id'=$1::bigint::text)
   OR ($2 IN ('downloaded','uploading','verifying') AND j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.state<>'verified' AND p.id::text=j.args->>'replica_id'))
-  OR ($2='cleanup_pending' AND j.kind='media_cleanup' AND j.args->>'media_id'=$1::text))
+  OR ($2='cleanup_pending' AND j.kind='media_cleanup' AND j.args->>'media_id'=$1::bigint::text))
   ORDER BY j.id DESC LIMIT 1 FOR UPDATE`,id,state).Scan(&jobID)
   if errors.Is(err,pgx.ErrNoRows)&&cancelled{
    // River may have expired the old cancelled job. Recreate the stage from
@@ -318,7 +318,7 @@ func(a *Actions)accountExists(ctx context.Context,id int64)bool{
 func(a *Actions)cancelMediaJobs(ctx context.Context,tx pgx.Tx,id int64)(bool,error){
  rows,err:=tx.Query(ctx,`SELECT j.id,j.state::text FROM river_job j
  WHERE j.state IN ('available','pending','running','retryable','scheduled')
- AND ((j.kind='media_download' AND j.args->>'media_id'=$1::text)
+ AND ((j.kind='media_download' AND j.args->>'media_id'=$1::bigint::text)
  OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id')))
  ORDER BY j.id FOR UPDATE OF j`,id)
  if err!=nil{return false,err}
