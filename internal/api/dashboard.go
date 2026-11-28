@@ -7,6 +7,7 @@ import(
  "io/fs"
  "net/http"
  "strings"
+ "strconv"
  "time"
 
  "github.com/hctty27/telegram-backup/internal/buildinfo"
@@ -52,15 +53,13 @@ func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional
  EXISTS(SELECT 1 FROM media_files f JOIN messages m ON m.id=f.message_id JOIN river_job j ON
  ((j.kind='media_download' AND j.args->>'media_id'=f.id::text) OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas rp WHERE rp.media_id=f.id AND rp.id::text=j.args->>'replica_id')))
  WHERE m.chat_id=c.id AND f.cancelled_at IS NOT NULL AND j.state IN ('available','pending','running','retryable','scheduled')) AS cancellation_pending FROM telegram_chats c LEFT JOIN backup_policies p ON p.chat_id=c.id ORDER BY c.id DESC LIMIT 100)x`))
-  r.Get("/tasks",jsonQuery(pool,`SELECT coalesce(json_agg(x),'[]'::json) FROM
-   (SELECT f.id::text,f.filename,CASE WHEN f.cancelled_at IS NOT NULL AND EXISTS(SELECT 1 FROM river_job cj WHERE cj.state IN ('available','pending','running','retryable','scheduled') AND ((cj.kind='media_download' AND cj.args->>'media_id'=f.id::text) OR (cj.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas cp WHERE cp.media_id=f.id AND cp.id::text=cj.args->>'replica_id')))) THEN 'cancel_requested' WHEN f.cancelled_at IS NOT NULL THEN 'cancelled' ELSE f.state END AS state,f.expected_bytes,f.updated_at,f.last_error,c.title AS chat_title,
+  r.Get("/tasks",mediaPageQuery(pool,`SELECT f.id::text,f.filename,CASE WHEN f.cancelled_at IS NOT NULL AND EXISTS(SELECT 1 FROM river_job cj WHERE cj.state IN ('available','pending','running','retryable','scheduled') AND ((cj.kind='media_download' AND cj.args->>'media_id'=f.id::text) OR (cj.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas cp WHERE cp.media_id=f.id AND cp.id::text=cj.args->>'replica_id')))) THEN 'cancel_requested' WHEN f.cancelled_at IS NOT NULL THEN 'cancelled' ELSE f.state END AS state,f.expected_bytes,f.updated_at,f.last_error,c.title AS chat_title,
    j.state::text AS queue_state,j.attempt,j.max_attempts FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id
    LEFT JOIN LATERAL(SELECT rj.state,rj.attempt,rj.max_attempts FROM river_job rj
    WHERE (rj.kind IN ('media_download','media_cleanup') AND rj.args->>'media_id'=f.id::text)
    OR (rj.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=f.id AND p.id::text=rj.args->>'replica_id'))
-   ORDER BY rj.id DESC LIMIT 1) j ON true WHERE f.state<>'completed' ORDER BY f.id DESC LIMIT 100)x`))
-  r.Get("/archive",jsonQuery(pool,`SELECT coalesce(json_agg(x),'[]'::json) FROM
-   (SELECT f.id::text,f.filename,f.state,f.expected_bytes,f.updated_at,c.title AS chat_title FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE f.state='completed' ORDER BY f.id DESC LIMIT 100)x`))
+   ORDER BY rj.id DESC LIMIT 1) j ON true WHERE f.state<>'completed'`))
+  r.Get("/archive",mediaPageQuery(pool,`SELECT f.id::text,f.filename,f.state,f.expected_bytes,f.updated_at,c.title AS chat_title FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE f.state='completed'`))
   for _,register:=range additional{register(r)}
   r.Get("/storage",jsonQuery(pool,`SELECT coalesce(json_agg(x),'[]'::json) FROM
    (SELECT id::text,name,kind,enabled FROM storage_remotes ORDER BY id DESC LIMIT 100)x`))
@@ -93,4 +92,36 @@ func jsonQuery(pool *pgxpool.Pool,sql string)http.HandlerFunc{
   w.Header().Set("Content-Type","application/json")
   _,_=w.Write(data)
  }
+}
+
+ // The legacy no-parameter endpoint returns the most recent 100 rows.
+ // The console requests a bounded page with filters applied before pagination.
+func mediaPageQuery(pool *pgxpool.Pool,base string)http.HandlerFunc{
+ legacy:=jsonQuery(pool,`SELECT coalesce(json_agg(x ORDER BY x.id::bigint DESC),'[]'::json) FROM (`+base+` ORDER BY f.id DESC LIMIT 100)x`)
+ paged:=`WITH records AS (`+base+`), filtered AS (
+ SELECT * FROM records WHERE ($1='' OR strpos(lower(filename),lower($1))>0 OR strpos(lower(chat_title),lower($1))>0)
+ AND ($2='' OR state=$2)
+ ), page AS (SELECT * FROM filtered ORDER BY id::bigint DESC LIMIT $3 OFFSET $4)
+ SELECT json_build_object('rows',coalesce((SELECT json_agg(page ORDER BY id::bigint DESC) FROM page),'[]'::json),'total',(SELECT count(*) FROM filtered))`
+ return func(w http.ResponseWriter,r *http.Request){
+  q:=r.URL.Query()
+  if !q.Has("limit")&&!q.Has("offset")&&!q.Has("search")&&!q.Has("state"){legacy(w,r);return}
+  limit,offset,err:=mediaPageBounds(q.Get("limit"),q.Get("offset"))
+  search,state:=strings.TrimSpace(q.Get("search")),q.Get("state")
+  if err!=nil||len(search)>512||len(state)>32{http.Error(w,"invalid media page",400);return}
+  ctx,cancel:=context.WithTimeout(r.Context(),10*time.Second);defer cancel()
+  var data []byte
+  if err=pool.QueryRow(ctx,paged,search,state,limit,offset).Scan(&data);err!=nil||!json.Valid(data){http.Error(w,"database query unavailable",503);return}
+  w.Header().Set("Content-Type","application/json")
+  w.Header().Set("Cache-Control","no-store")
+  _,_=w.Write(data)
+ }
+}
+func mediaPageBounds(rawLimit,rawOffset string)(int64,int64,error){
+ limit,offset:=int64(25),int64(0)
+ var err error
+ if rawLimit!=""{limit,err=strconv.ParseInt(rawLimit,10,64);if err!=nil{return 0,0,err}}
+ if rawOffset!=""{offset,err=strconv.ParseInt(rawOffset,10,64);if err!=nil{return 0,0,err}}
+ if limit<1||limit>100||offset<0{return 0,0,errors.New("invalid media pagination")}
+ return limit,offset,nil
 }
