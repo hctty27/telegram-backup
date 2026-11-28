@@ -2,10 +2,20 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Explicitly publish the verified main image to GHCR'
+        type: boolean
+        default: false
+        required: true
+      version:
+        description: 'Optional stable image tag (vX.Y.Z); leave empty for main commit version'
+        type: string
+        required: false
+        default: ''
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -129,10 +139,16 @@ jobs:
             go.sum
             web/package-lock.json
       - name: Build application image
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish == true && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
         run: |
           set -euo pipefail
           version="main-${GITHUB_SHA:0:12}"
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF#refs/tags/}"; fi
+          if [[ "$RELEASE_REQUESTED" == true && -n "$RELEASE_VERSION" ]]; then
+            [[ "$RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid stable image version" >&2; exit 1; }
+            version="$RELEASE_VERSION"
+          fi
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then version="pr-${GITHUB_SHA:0:12}"; fi
           built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           docker build -f Dockerfile -t telegram-backup:ci \
@@ -159,10 +175,10 @@ jobs:
           curl -fsS -H "Authorization: Bearer $TGB_ADMIN_TOKEN" http://127.0.0.1:8080/api/capabilities | jq -e '.workers_enabled == true'
           curl -fsS -H "Authorization: Bearer $TGB_ADMIN_TOKEN" http://127.0.0.1:8080/api/monitor | jq -e '.disk.quota_bytes > 0'
       - name: Export verified application image
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish == true && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
         run: docker save telegram-backup:ci | gzip -1 > image-${{ matrix.arch }}.tar.gz
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish == true && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
         with:
           name: verified-image-${{ matrix.arch }}
           path: image-${{ matrix.arch }}.tar.gz
@@ -229,7 +245,7 @@ jobs:
           TGB_PLAYWRIGHT_DIR="$RUNNER_TEMP/tgb-browser" node tests/responsive.mjs
   publish:
     needs: [verify, security, browser]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish == true && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -239,6 +255,7 @@ jobs:
       IMAGE: ghcr.io/hctty27/telegram-backup
       GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       REF: ${{ github.ref }}
+      RELEASE_VERSION: ${{ inputs.version }}
       SHA: ${{ github.sha }}
       BUILD_ID: ${{ github.run_id }}-${{ github.run_attempt }}
     steps:
@@ -251,10 +268,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$REF" != refs/heads/main && ! "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Only stable semantic-version tags are published" >&2
+          if [[ "$REF" != refs/heads/main || "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+            echo "Only explicit manual releases from main are allowed" >&2
             exit 1
           fi
+          if [[ -n "$RELEASE_VERSION" && ! "$RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid stable image version" >&2
+            exit 1
+          fi
+          # Never publish an older main revision after a newer merge.
+          current=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
+          [[ "$current" == "$SHA" ]] || { echo "main advanced; explicitly request a fresh release" >&2; exit 1; }
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io >/dev/null' EXIT
           for arch in amd64 arm64; do
@@ -266,11 +290,9 @@ jobs:
             docker push "$tag"
             docker image rm telegram-backup:ci "$tag"
           done
-          tags=(-t "$IMAGE:sha-$SHA")
-          if [[ "$REF" == refs/heads/main ]]; then
-            tags+=(-t "$IMAGE:latest")
-          else
-            tags+=(-t "$IMAGE:${REF#refs/tags/}")
-          fi
+          tags=(-t "$IMAGE:sha-$SHA" -t "$IMAGE:latest")
+          if [[ -n "$RELEASE_VERSION" ]]; then tags+=(-t "$IMAGE:$RELEASE_VERSION"); fi
+          current=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
+          [[ "$current" == "$SHA" ]] || { echo "main advanced; refusing to update release tags" >&2; exit 1; }
           docker buildx imagetools create "${tags[@]}" "$IMAGE:build-$BUILD_ID-amd64" "$IMAGE:build-$BUILD_ID-arm64"
           docker buildx imagetools inspect "$IMAGE:sha-$SHA"

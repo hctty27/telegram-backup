@@ -38,7 +38,16 @@ docker compose up -d --no-build
 docker compose ps
 ```
 
-CI 对 linux/amd64 和 linux/arm64 分别构建并验证实际镜像，安全扫描通过后才发布。main 推送更新 latest，稳定版本标签推送发布对应版本，均带完整 sha 标签。可设置 TGB_IMAGE 为指定标签或 digest 以固定版本。发布失败时不应假定最新镜像已可用。
+CI 对 linux/amd64 和 linux/arm64 分别构建并验证实际镜像。PR、合并 main、推送代码只执行验证，不发布镜像；推送 Git 标签也不触发发布。仅仓库所有者显式手动触发 CI（选择 main，勾选 publish）且所有检查通过后，才会发布 latest 与完整 sha 标签。可选 version 输入 vX.Y.Z，同时发布对应版本镜像标签。其他分支、Git 标签和普通手动验证不发布。发布前检查 main 未变化。可设置 TGB_IMAGE 为指定标签或 digest 以固定版本。发布失败时不应假定最新镜像已可用。
+
+手动发布（使用仓库所有者的 GitHub CLI 登录）：
+
+```sh
+gh workflow run ci.yml --ref main -f publish=true
+# 可选指定稳定镜像版本：gh workflow run ci.yml --ref main -f publish=true -f version=v1.0.0
+```
+
+合并和发布是独立操作；不要在未收到所有者明确发布指令时运行上述命令。
 
 开发者需要从源码构建时：
 
@@ -72,7 +81,7 @@ go test -race ./...
 
 ## 版本管理
 
-主分支镜像使用 `main-<12位提交>` 作为构建版本，保留 `latest` 与 `sha-<完整提交>` 镜像标签；稳定 Git 标签 `vX.Y.Z` 生成对应正式版本镜像。未打稳定标签的 main 构建不冒充正式发行版本。应用和前端展示同一二进制的版本、完整 Git Commit、UTC 构建时间、Go 版本与平台；不同 CPU 架构的实际构建时间可以不同。
+手动发布主分支镜像默认使用 `main-<12位提交>` 作为构建版本，保留 `latest` 与 `sha-<完整提交>` 镜像标签；手动指定 `version=vX.Y.Z` 时生成对应稳定版本镜像标签及版本信息，不自动创建 Git 标签。未指定稳定版本的构建不冒充正式发行版本。应用和前端展示同一二进制的版本、完整 Git Commit、UTC 构建时间、Go 版本与平台；不同 CPU 架构的实际构建时间可以不同。
 
 ```sh
 docker compose exec app server --version
