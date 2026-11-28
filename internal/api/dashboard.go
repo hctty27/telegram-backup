@@ -15,7 +15,8 @@ import(
 )
 
 func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional ...func(chi.Router))(http.Handler,error){
- if pool==nil||len(token)<32||assets==nil{return nil,errors.New("database, assets, and a strong admin token required")}
+ if pool==nil||assets==nil{return nil,errors.New("database and assets required")}
+ if len(token)<8{return nil,errors.New("admin token must be at least 8 bytes")}
  auth,err:=newAdminAuth(pool,token);if err!=nil{return nil,err}
  r:=chi.NewRouter()
  r.Get("/api/health",NewRouter().ServeHTTP)
