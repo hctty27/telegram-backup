@@ -88,7 +88,7 @@ func TestDurablePipeline(t *testing.T){
  if _,err=pool.Exec(ctx,"UPDATE media_files SET cancelled_at=now() WHERE id=$1",media);err!=nil{t.Fatal(err)}
  if err=e.IngestLive(ctx,event);err!=nil{t.Fatal(err)}
  if err=e.Schedule(ctx);err!=nil{t.Fatal(err)}
- if err=e.Download(ctx,queue.DownloadArgs{MediaID:media});err!=nil{t.Fatal(err)}
+ if err=e.Download(ctx,queue.DownloadArgs{MediaID:media});err==nil{t.Fatal("cancelled worker must return cancellation")}
  var cancelledAdmitted bool;var cancelledState string
  if err=pool.QueryRow(ctx,"SELECT download_enqueued,state FROM media_files WHERE id=$1",media).Scan(&cancelledAdmitted,&cancelledState);err!=nil||cancelledAdmitted||cancelledState!="discovered"{t.Fatalf("cancelled discovery advanced: %v %s %v",cancelledAdmitted,cancelledState,err)}
  stats,err:=e.ChatQueueStats(ctx,chat);if err!=nil||stats.Cancelled!=1||stats.WaitingDownload!=0||stats.PendingBytes!=0{t.Fatalf("cancelled stats: %+v %v",stats,err)}
@@ -104,6 +104,9 @@ func TestDurablePipeline(t *testing.T){
  if err=e.Download(ctx,queue.DownloadArgs{MediaID:media});err!=nil{t.Fatal(err)}
  var local,state string
  if err=pool.QueryRow(ctx,"SELECT local_path,state FROM media_files WHERE id=$1",media).Scan(&local,&state);err!=nil||state!="downloaded"{t.Fatalf("staging: %s %v",state,err)}
+ if _,err=pool.Exec(ctx,"UPDATE media_files SET cancelled_at=now() WHERE id=$1",media);err!=nil{t.Fatal(err)}
+ if err=e.Upload(ctx,queue.UploadArgs{ReplicaID:replica});err==nil{t.Fatal("cancelled upload must return cancellation")}
+ if _,err=pool.Exec(ctx,"UPDATE media_files SET cancelled_at=NULL WHERE id=$1",media);err!=nil{t.Fatal(err)}
  if err=e.Cleanup(ctx,queue.CleanupArgs{MediaID:media});err!=nil{t.Fatal(err)}
  if _,err=os.Stat(local);err!=nil{t.Fatal("unverified local file deleted")}
  if _,err=pool.Exec(ctx,"UPDATE backup_policies SET upload_enabled=false WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
