@@ -1,0 +1,60 @@
+package api
+
+import (
+ "context"
+ "net/http"
+ "net/http/httptest"
+ "os"
+ "strings"
+ "strconv"
+ "testing"
+ "time"
+
+ "github.com/go-chi/chi/v5"
+ "github.com/hctty27/telegram-backup/internal/backup"
+ "github.com/hctty27/telegram-backup/internal/queue"
+ "github.com/jackc/pgx/v5/pgxpool"
+)
+
+func TestBackupStopAndRetryDatabase(t *testing.T){
+ url:=os.Getenv("TGB_INTEGRATION_DATABASE_URL")
+ if url==""{t.Skip("disposable integration database not configured")}
+ ctx,cancel:=context.WithTimeout(context.Background(),time.Minute);defer cancel()
+ pool,err:=pgxpool.New(ctx,url);if err!=nil{t.Fatal(err)};defer pool.Close()
+ e:=&backup.Engine{Pool:pool}
+ e.Jobs,err=queue.New(pool,e.Handlers());if err!=nil{t.Fatal(err)}
+ var account,chat,remote,media,message,job int64
+ if err=pool.QueryRow(ctx,"INSERT INTO telegram_accounts(api_id,api_hash_ciphertext,enabled) VALUES(123,decode('','hex'),true) RETURNING id").Scan(&account);err!=nil{t.Fatal(err)}
+ if err=pool.QueryRow(ctx,"INSERT INTO telegram_chats(account_id,peer_kind,peer_id,title,enabled) VALUES($1,'chat',9001,'stop-test',true) RETURNING id",account).Scan(&chat);err!=nil{t.Fatal(err)}
+ if err=pool.QueryRow(ctx,"INSERT INTO storage_remotes(name,kind,config_ciphertext,enabled) VALUES($1,'test',decode('','hex'),true) RETURNING id","stop-test-"+time.Now().Format("20060102150405.000000000")).Scan(&remote);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"INSERT INTO backup_policies(chat_id,remote_id,enabled) VALUES($1,$2,true)",chat,remote);err!=nil{t.Fatal(err)}
+ if err=pool.QueryRow(ctx,"INSERT INTO messages(chat_id,telegram_message_id,sent_at) VALUES($1,1,now()) RETURNING id",chat).Scan(&message);err!=nil{t.Fatal(err)}
+ if err=pool.QueryRow(ctx,"INSERT INTO media_files(message_id,attachment_key,filename,expected_bytes,download_enqueued) VALUES($1,'document:1','test.bin',3,true) RETURNING id",message).Scan(&media);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"INSERT INTO media_replicas(media_id,remote_id,remote_path) VALUES($1,$2,'test.bin')",media,remote);err!=nil{t.Fatal(err)}
+ tx,err:=pool.Begin(ctx);if err!=nil{t.Fatal(err)}
+ if err=queue.EnqueueTx(ctx,e.Jobs,tx,queue.DownloadArgs{MediaID:media});err!=nil{_ = tx.Rollback(ctx);t.Fatal(err)}
+ if err=tx.Commit(ctx);err!=nil{t.Fatal(err)}
+ if err=pool.QueryRow(ctx,"SELECT id FROM river_job WHERE kind='media_download' AND args->>'media_id'=$1::bigint::text ORDER BY id DESC LIMIT 1",media).Scan(&job);err!=nil{t.Fatal(err)}
+
+ r:=chi.NewRouter()
+ (&Actions{Pool:pool,Engine:e}).Routes(r)
+ post:=func(path,body string,want int){
+  t.Helper()
+  req:=httptest.NewRequest(http.MethodPost,path,strings.NewReader(body)).WithContext(ctx)
+  w:=httptest.NewRecorder();r.ServeHTTP(w,req)
+  if w.Code!=want{t.Fatalf("%s: got %d want %d: %s",path,w.Code,want,w.Body.String())}
+ }
+ chatPath:="/chats/"+strconv.FormatInt(chat,10)
+ taskPath:="/tasks/"+strconv.FormatInt(media,10)
+ post(chatPath+"/stop","",200)
+ var stopped,cancelled,enabled bool
+ var jobState string
+ if err=pool.QueryRow(ctx,"SELECT stopped_at IS NOT NULL,enabled FROM backup_policies WHERE chat_id=$1",chat).Scan(&stopped,&enabled);err!=nil||!stopped||enabled{t.Fatalf("stop state: %v %v %v",stopped,enabled,err)}
+ if err=pool.QueryRow(ctx,"SELECT cancelled_at IS NOT NULL FROM media_files WHERE id=$1",media).Scan(&cancelled);err!=nil||!cancelled{t.Fatalf("media cancellation: %v %v",cancelled,err)}
+ if err=pool.QueryRow(ctx,"SELECT state::text FROM river_job WHERE id=$1",job).Scan(&jobState);err!=nil||jobState!="cancelled"{t.Fatalf("job cancellation: %s %v",jobState,err)}
+ post(taskPath+"/retry","",409)
+ post(chatPath+"/backup-state",`{"running":true}`,200)
+ if err=pool.QueryRow(ctx,"SELECT cancelled_at IS NOT NULL FROM media_files WHERE id=$1",media).Scan(&cancelled);err!=nil||!cancelled{t.Fatalf("restart revived cancelled media: %v %v",cancelled,err)}
+ post(taskPath+"/retry","",200)
+ if err=pool.QueryRow(ctx,"SELECT cancelled_at IS NOT NULL FROM media_files WHERE id=$1",media).Scan(&cancelled);err!=nil||cancelled{t.Fatalf("retry did not clear cancellation: %v %v",cancelled,err)}
+}
