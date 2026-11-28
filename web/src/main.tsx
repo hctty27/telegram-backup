@@ -1,7 +1,7 @@
 import React,{useState,useEffect} from "react"
 import {createRoot} from "react-dom/client"
 import {QueryClient,QueryClientProvider,useQuery,useQueryClient} from "@tanstack/react-query"
-import {Activity,Archive,Cloud,Database,HardDrive,LayoutDashboard,ListChecks,LogOut,MessagesSquare,Moon,Send,Sun,Users,RefreshCw,ShieldCheck,AlertCircle,Menu,X} from "lucide-react"
+import {Activity,Archive,Cloud,Database,HardDrive,LayoutDashboard,ListChecks,LogOut,MessagesSquare,Moon,Send,Sun,Users,RefreshCw,ShieldCheck,AlertCircle,Menu,X,Eye,EyeOff,KeyRound,ArrowRight,LoaderCircle,LockKeyhole} from "lucide-react"
 import {Card} from "@/components/ui/card"
 import {cn} from "@/lib/utils"
 import {AdminControls,useCapabilities} from "@/components/admin-controls"
@@ -59,6 +59,36 @@ function DataView({page}:{page:Page}){
 }
 function readPage():Page{const key=window.location.hash.slice(1);return pages.some(p=>p.key===key)?key as Page:"overview"}
 function readTheme(){try{const v=localStorage.getItem("tgb-theme");if(v==="dark"||v==="light")return v==="dark"}catch{}return window.matchMedia("(prefers-color-scheme: dark)").matches}
+type LoginScreenProps={auth:"checking"|"signed-out"|"unavailable";theme:React.ReactNode;draft:string;busy:boolean;error:string;onDraft:(value:string)=>void;onLogin:()=>void;onRetry:()=>void}
+function LoginScreen({auth,theme,draft,busy,error,onDraft,onLogin,onRetry}:LoginScreenProps){
+ const [visible,setVisible]=useState(false)
+ useEffect(()=>{if(busy||auth!=="signed-out")setVisible(false)},[busy,auth])
+ return <main className="login-shell login-page">
+  <div className="login-theme absolute">{theme}</div>
+  <div className="login-content">
+   <header className="login-brand"><span className="login-logo"><Send aria-hidden="true" size={23}/></span><span>TelegramBackup</span></header>
+   <section className="login-card" aria-labelledby="login-heading">
+    <div className="login-heading">
+     <span className="login-eyebrow"><span aria-hidden="true"/>自托管控制台</span>
+     <h1 id="login-heading">{auth==="unavailable"?"暂时无法连接":"欢迎回来"}</h1>
+     <p>{auth==="unavailable"?"请检查服务连接后重试。":"登录以管理你的 Telegram 备份。"}</p>
+    </div>
+    {auth==="checking"?<div className="login-status" role="status"><LoaderCircle className="animate-spin" size={20} aria-hidden="true"/>正在验证登录状态…</div>:auth==="unavailable"?<button className="login-submit" type="button" onClick={onRetry}><RefreshCw size={17} aria-hidden="true"/>重试连接</button>:<form className="login-form" onSubmit={e=>{e.preventDefault();onLogin()}}>
+     <label htmlFor="token">管理令牌</label>
+     <div className="login-input-wrap"><KeyRound size={18} className="login-key" aria-hidden="true"/>
+      <input id="token" name="admin-token" type={visible?"text":"password"} autoComplete="current-password" autoCapitalize="none" spellCheck={false} required minLength={8} disabled={busy} aria-invalid={!!error} aria-describedby={error?"login-error":"login-hint"} value={draft} onChange={e=>onDraft(e.target.value)} placeholder="请输入管理令牌"/>
+      <button type="button" className="login-reveal" disabled={busy} aria-label={visible?"隐藏令牌":"显示令牌"} onClick={()=>setVisible(v=>!v)}>{visible?<EyeOff size={18}/>:<Eye size={18}/>}</button>
+     </div>
+     <p id="login-hint" className="login-hint">使用服务器配置的 <code>TGB_ADMIN_TOKEN</code></p>
+     {error&&<p className="login-error" role="alert" id="login-error"><AlertCircle size={16} aria-hidden="true"/>{error}</p>}
+     <button type="submit" disabled={busy} className="login-submit">{busy?<LoaderCircle className="animate-spin" size={18} aria-hidden="true"/>:null}{busy?"正在登录…":"进入控制台"}{!busy&&<ArrowRight size={18} aria-hidden="true"/>}</button>
+    </form>}
+    <div className="login-security"><LockKeyhole size={15} aria-hidden="true"/><span>会话通过 Cookie 保存，请使用可信 HTTPS 连接。</span></div>
+   </section>
+   <footer className="login-footer">TelegramBackup <span aria-hidden="true">·</span> 自托管备份</footer>
+  </div>
+ </main>
+}
 function App(){
  const [page,setPage]=useState<Page>(readPage),[auth,setAuth]=useState<"checking"|"signed-in"|"signed-out"|"unavailable">("checking"),[draft,setDraft]=useState(""),[menuOpen,setMenuOpen]=useState(false)
  const [dark,setDark]=useState(readTheme)
@@ -83,8 +113,7 @@ function App(){
  const version=useQuery({queryKey:["version"],queryFn:({signal})=>load<VersionInfo>("version",signal),enabled:auth==="signed-in",staleTime:60000})
  useEffect(()=>{document.documentElement.classList.toggle("dark",dark)},[dark])
  const theme=<button aria-label="切换主题" className="icon-button rounded-lg border border-border bg-card" onClick={()=>{const next=!dark;setDark(next);try{localStorage.setItem("tgb-theme",next?"dark":"light")}catch{}}}>{dark?<Sun className="size-4"/>:<Moon className="size-4"/>}</button>
- if(auth==="checking"||auth==="unavailable")return <main className="login-shell grid min-h-dvh place-items-center p-4"><Card className="p-6">{auth==="checking"?"正在验证登录状态…":<><p>登录服务暂不可用</p><button className="mt-3 text-primary" onClick={()=>void check()}>重试</button></>}</Card></main>
- if(auth!=="signed-in")return <main className="login-shell grid min-h-dvh place-items-center p-4"><div className="login-theme absolute">{theme}</div><Card className="w-full min-w-0 max-w-sm p-5 sm:p-8"><div className="mb-6 flex size-11 items-center justify-center rounded-xl bg-blue-600 text-white"><Send className="size-5"/></div><h1 className="text-2xl font-semibold tracking-tight">TelegramBackup</h1><p className="mt-2 text-sm text-muted-foreground">登录自托管备份控制台</p><form className="mt-6 space-y-3" onSubmit={e=>{e.preventDefault();void signIn()}}><label htmlFor="token" className="text-sm font-medium">管理令牌</label><input id="token" type="password" autoComplete="off" required minLength={8} className="w-full rounded-lg border border-border bg-background px-3 py-3 text-base md:text-sm" value={draft} onChange={e=>setDraft(e.target.value)} placeholder="输入 TGB_ADMIN_TOKEN"/><button type="submit" disabled={busy} className="min-h-11 w-full rounded-lg bg-blue-600 py-2.5 text-sm font-medium text-white hover:bg-blue-700">{busy?"正在登录…":"进入控制台"}</button>{authError&&<p role="alert" className="text-sm text-red-500">{authError}</p>}</form><p className="mt-4 text-xs text-muted-foreground">登录会话保存在安全 Cookie 中。请通过可信 HTTPS 访问。</p></Card></main>
+ if(auth!=="signed-in")return <LoginScreen auth={auth} theme={theme} draft={draft} busy={busy} error={authError} onDraft={setDraft} onLogin={()=>void signIn()} onRetry={()=>void check()}/>
  return <div className="app-shell min-h-dvh lg:grid lg:grid-cols-[230px_minmax(0,1fr)]">
  <aside className="min-w-0 border-b border-border bg-card lg:sticky lg:top-0 lg:h-dvh lg:overflow-y-auto lg:border-b-0 lg:border-r">
   <div className="flex min-w-0 items-center gap-3 px-4 py-3 md:p-5">
