@@ -36,7 +36,7 @@ func(e *Engine) admit(ctx context.Context,tx pgx.Tx)error{
  SELECT f.id,m.chat_id,row_number() OVER(PARTITION BY m.chat_id ORDER BY f.id) AS rn
  FROM media_files f JOIN messages m ON m.id=f.message_id
  JOIN backup_policies p ON p.chat_id=m.chat_id
- WHERE NOT f.download_enqueued AND f.state='discovered' AND p.download_enabled
+ WHERE NOT f.download_enqueued AND f.state='discovered' AND f.cancelled_at IS NULL AND p.download_enabled
  )
  SELECT c.id FROM candidates c LEFT JOIN counts a ON a.chat_id=c.chat_id
  WHERE c.rn<=greatest(0,$1-coalesce(a.n,0))
@@ -46,7 +46,7 @@ func(e *Engine) admit(ctx context.Context,tx pgx.Tx)error{
  for rows.Next(){var id int64;if err=rows.Scan(&id);err!=nil{rows.Close();return err};ids=append(ids,id)}
  err=rows.Err();rows.Close();if err!=nil{return err}
  for _,id:=range ids{
-  tag,err:=tx.Exec(ctx,`UPDATE media_files SET download_enqueued=true WHERE id=$1 AND NOT download_enqueued AND state='discovered'`,id)
+  tag,err:=tx.Exec(ctx,`UPDATE media_files SET download_enqueued=true WHERE id=$1 AND NOT download_enqueued AND state='discovered' AND cancelled_at IS NULL`,id)
   if err!=nil{return err}
   if tag.RowsAffected()==1{if err=queue.EnqueueTx(ctx,e.Jobs,tx,queue.DownloadArgs{MediaID:id});err!=nil{return err}}
  }
@@ -67,7 +67,7 @@ func(e *Engine) historyBudget(ctx context.Context,tx pgx.Tx,chat int64)(bool,err
  SELECT s.history_backpressured,
  (SELECT count(DISTINCT media_id) FROM active WHERE chat_id=$1)+
  (SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id
- WHERE m.chat_id=$1 AND NOT f.download_enqueued AND f.state='discovered')
+ WHERE m.chat_id=$1 AND NOT f.download_enqueued AND f.state='discovered' AND f.cancelled_at IS NULL)
  FROM sync_checkpoints s WHERE s.chat_id=$1`,chat).Scan(&held,&pending)
  if err!=nil{return false,err}
  wait:=historyWait(held,pending)
@@ -89,6 +89,7 @@ type QueueStats struct{
  Cleanup int64 `json:"cleanup"`
  Completed int64 `json:"completed"`
  Failed int64 `json:"failed"`
+ Cancelled int64 `json:"cancelled"`
  PendingBytes int64 `json:"pending_bytes"`
  Backpressured bool `json:"backpressured"`
 }
@@ -105,15 +106,16 @@ func(e *Engine) ChatQueueStats(ctx context.Context,chat int64)(QueueStats,error)
  bool_or(kind='media_cleanup') AS cleanup
  FROM active WHERE chat_id=$1 GROUP BY media_id)
  SELECT
- count(*) FILTER(WHERE (NOT f.download_enqueued AND f.state='discovered') OR coalesce(j.waiting_download,false)),
+ count(*) FILTER(WHERE (NOT f.download_enqueued AND f.state='discovered' AND f.cancelled_at IS NULL) OR coalesce(j.waiting_download,false)),
  count(*) FILTER(WHERE coalesce(j.downloading,false)),
  count(*) FILTER(WHERE coalesce(j.waiting_upload,false)),
  count(*) FILTER(WHERE coalesce(j.uploading,false)),
  count(*) FILTER(WHERE coalesce(j.cleanup,false)),
  count(*) FILTER(WHERE f.state='completed'),
- count(*) FILTER(WHERE f.state IN ('failed','blocked') OR (f.download_enqueued AND f.state<>'completed' AND j.media_id IS NULL)),
- coalesce(sum(f.expected_bytes) FILTER(WHERE f.state NOT IN ('completed','blocked','failed') AND (j.media_id IS NOT NULL OR NOT f.download_enqueued)),0)::bigint,
+ count(*) FILTER(WHERE f.cancelled_at IS NULL AND (f.state IN ('failed','blocked') OR (f.download_enqueued AND f.state<>'completed' AND j.media_id IS NULL))),
+ count(*) FILTER(WHERE f.cancelled_at IS NOT NULL),
+ coalesce(sum(f.expected_bytes) FILTER(WHERE f.cancelled_at IS NULL AND f.state NOT IN ('completed','blocked','failed') AND (j.media_id IS NOT NULL OR NOT f.download_enqueued)),0)::bigint,
  coalesce((SELECT history_backpressured FROM sync_checkpoints WHERE chat_id=$1),false)
- FROM media f LEFT JOIN status j ON j.media_id=f.id`,chat).Scan(&s.WaitingDownload,&s.Downloading,&s.WaitingUpload,&s.Uploading,&s.Cleanup,&s.Completed,&s.Failed,&s.PendingBytes,&s.Backpressured)
+ FROM media f LEFT JOIN status j ON j.media_id=f.id`,chat).Scan(&s.WaitingDownload,&s.Downloading,&s.WaitingUpload,&s.Uploading,&s.Cleanup,&s.Completed,&s.Failed,&s.Cancelled,&s.PendingBytes,&s.Backpressured)
  return s,err
 }
