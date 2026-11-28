@@ -186,3 +186,32 @@ func reserveResume(root,own string,remaining int64,quota *disk.Manager)(func(),e
  }
  return nil,err
 }
+
+// DiscardInactiveResume removes only an unpublished, inactive download prefix.
+// The caller must serialize with task retry and confirm no live jobs remain.
+// A published file always wins, even if its database commit was interrupted.
+func DiscardInactiveResume(root string,id int64)(int64,error){
+ if id<=0{return 0,errors.New("invalid media id")}
+ root,err:=filepath.Abs(root);if err!=nil{return 0,err}
+ st,err:=os.Lstat(root);if err!=nil||!st.IsDir()||st.Mode().Perm()&0077!=0{return 0,errors.New("private staging directory required")}
+ stem:=strconv.FormatInt(id,10)
+ part:=filepath.Join(root,stem+".resume.part")
+ meta:=filepath.Join(root,stem+".resume.json")
+ resumeMu.Lock();defer resumeMu.Unlock()
+ if activeResumes[part]{return 0,errors.New("download still owns partial")}
+ if _,err=os.Lstat(filepath.Join(root,stem+".media"));!errors.Is(err,os.ErrNotExist){return 0,errors.New("published stage exists or cannot be inspected")}
+ // Validate both paths before unlinking either; never follow symlinks.
+ var removed int64
+ for _,p:=range []string{meta,part}{
+  info,e:=regularPrivate(p)
+  if errors.Is(e,os.ErrNotExist){continue}
+  if e!=nil{return 0,e}
+  if p==part{removed=info.Size()}
+ }
+ // Delete metadata first so an interrupted cleanup cannot authorize old bytes.
+ for _,p:=range []string{meta,part}{
+  if err=os.Remove(p);err!=nil&&!errors.Is(err,os.ErrNotExist){return 0,err}
+ }
+ if err=syncDirectory(root);err!=nil{return 0,err}
+ return removed,nil
+}
