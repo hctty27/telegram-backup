@@ -36,7 +36,7 @@ func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional
   })
   r.Get("/overview",jsonQuery(pool,`SELECT json_build_object(
    'accounts',(SELECT count(*) FROM telegram_accounts),
-   'chats',(SELECT count(*) FROM backup_policies p JOIN telegram_chats c ON c.id=p.chat_id WHERE p.enabled AND p.download_enabled AND p.upload_enabled AND c.enabled AND p.stopped_at IS NULL AND NOT (p.backup_mode='history' AND EXISTS(SELECT 1 FROM sync_checkpoints sc WHERE sc.chat_id=c.id AND sc.history_complete) AND NOT EXISTS(SELECT 1 FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=c.id AND f.state<>'completed'))),
+   'chats',(SELECT count(*) FROM backup_policies p JOIN telegram_chats c ON c.id=p.chat_id WHERE p.desired_state='running' AND c.enabled AND NOT (p.backup_mode='history' AND EXISTS(SELECT 1 FROM sync_checkpoints sc WHERE sc.chat_id=c.id AND sc.history_complete) AND NOT EXISTS(SELECT 1 FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=c.id AND f.state<>'completed'))),
    'completed',(SELECT count(*) FROM media_files WHERE state='completed'),
    'active',(SELECT count(*) FROM media_files WHERE cancelled_at IS NULL AND state IN ('downloading','uploading','verifying')),
    'failed',(SELECT count(*) FROM media_files WHERE cancelled_at IS NULL AND state IN ('failed','blocked')),
@@ -46,7 +46,7 @@ func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional
   r.Get("/accounts",jsonQuery(pool,`SELECT coalesce(json_agg(x),'[]'::json) FROM
    (SELECT id::text,display_name,enabled,created_at FROM telegram_accounts ORDER BY id DESC LIMIT 100)x`))
   r.Get("/chats",jsonQuery(pool,`SELECT coalesce(json_agg(x),'[]'::json) FROM
-   (SELECT c.id::text,c.title,c.peer_kind,c.enabled,p.remote_id::text,p.scan_interval_seconds,p.download_enabled,p.upload_enabled,p.stopped_at,p.backup_mode,p.boundary_message_id,p.media_mask,
+   (SELECT c.id::text,c.title,c.peer_kind,c.enabled,p.remote_id::text,p.scan_interval_seconds,p.download_enabled,p.upload_enabled,p.stopped_at,p.desired_state,p.backup_mode,p.boundary_message_id,p.media_mask,
  (p.backup_mode='history' AND EXISTS(SELECT 1 FROM sync_checkpoints sc WHERE sc.chat_id=c.id AND sc.history_complete)) AS history_scan_complete,
  (p.backup_mode='history' AND EXISTS(SELECT 1 FROM sync_checkpoints sc WHERE sc.chat_id=c.id AND sc.history_complete)
  AND NOT EXISTS(SELECT 1 FROM media_files hf JOIN messages hm ON hm.id=hf.message_id WHERE hm.chat_id=c.id AND hf.state<>'completed')) AS history_backup_complete,
