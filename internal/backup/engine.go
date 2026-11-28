@@ -61,6 +61,7 @@ func(e *Engine)Schedule(ctx context.Context)error{
  JOIN backup_policies p ON p.chat_id=s.chat_id JOIN telegram_chats c ON c.id=s.chat_id
  JOIN telegram_accounts a ON a.id=c.account_id JOIN storage_remotes r ON r.id=p.remote_id
  WHERE s.next_scan_at<=now() AND p.enabled AND c.enabled AND a.enabled AND r.enabled
+ AND (p.backup_mode<>'history' OR NOT s.history_complete)
  AND NOT EXISTS(SELECT 1 FROM river_job j WHERE j.kind='telegram_sync'
  AND j.args->>'chat_id'=s.chat_id::text AND j.state IN ('available','pending','running','retryable','scheduled'))
  ORDER BY s.next_scan_at LIMIT 100 FOR UPDATE OF s SKIP LOCKED`)
@@ -78,13 +79,14 @@ func(e *Engine)Schedule(ctx context.Context)error{
 
 func(e *Engine)Sync(ctx context.Context,a queue.SyncArgs)error{
  var account,peerID,hash,remote,high,before,scanHigh int64
- var kind string
- var interval int
+ var kind,mode string
+ var interval,mask int
+ var boundary int64
  err:=e.Pool.QueryRow(ctx,`SELECT c.account_id,c.peer_kind,c.peer_id,coalesce(c.access_hash,0),p.remote_id,p.scan_interval_seconds,
- s.incremental_high_water,coalesce(s.history_before_id,0),s.scan_high_water
+ s.incremental_high_water,coalesce(s.history_before_id,0),s.scan_high_water,p.backup_mode,coalesce(p.boundary_message_id,0),p.media_mask
  FROM telegram_chats c JOIN telegram_accounts a ON a.id=c.account_id JOIN backup_policies p ON p.chat_id=c.id
  JOIN storage_remotes r ON r.id=p.remote_id JOIN sync_checkpoints s ON s.chat_id=c.id
- WHERE c.id=$1 AND c.enabled AND a.enabled AND p.enabled AND r.enabled`,a.ChatID).Scan(&account,&kind,&peerID,&hash,&remote,&interval,&high,&before,&scanHigh)
+ WHERE c.id=$1 AND c.enabled AND a.enabled AND p.enabled AND r.enabled AND (p.backup_mode<>'history' OR NOT s.history_complete)`,a.ChatID).Scan(&account,&kind,&peerID,&hash,&remote,&interval,&high,&before,&scanHigh,&mode,&boundary,&mask)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
  peer,err:=tgservice.Peer(kind,peerID,hash);if err!=nil{return err}
  page,err:=e.Telegram.ReadPage(ctx,account,peer,int(high),int(before))
@@ -92,15 +94,17 @@ func(e *Engine)Sync(ctx context.Context,a queue.SyncArgs)error{
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
  // Recheck policy and cursor before committing; changes made during network I/O
  // must not cause new discoveries to use a stale destination.
- var currentRemote,currentHigh,currentBefore,currentScan int64
- err=tx.QueryRow(ctx,`SELECT p.remote_id,s.incremental_high_water,coalesce(s.history_before_id,0),s.scan_high_water
+ var currentRemote,currentHigh,currentBefore,currentScan,currentBoundary int64
+ var currentMode string;var currentMask int
+ err=tx.QueryRow(ctx,`SELECT p.remote_id,s.incremental_high_water,coalesce(s.history_before_id,0),s.scan_high_water,p.backup_mode,coalesce(p.boundary_message_id,0),p.media_mask
  FROM backup_policies p JOIN sync_checkpoints s ON s.chat_id=p.chat_id
- JOIN telegram_chats c ON c.id=p.chat_id WHERE p.chat_id=$1 AND p.enabled AND c.enabled
- FOR UPDATE OF p,s,c`,a.ChatID).Scan(&currentRemote,&currentHigh,&currentBefore,&currentScan)
+ JOIN telegram_chats c ON c.id=p.chat_id WHERE p.chat_id=$1 AND p.enabled AND c.enabled AND (p.backup_mode<>'history' OR NOT s.history_complete)
+ FOR UPDATE OF p,s,c`,a.ChatID).Scan(&currentRemote,&currentHigh,&currentBefore,&currentScan,&currentMode,&currentBoundary,&currentMask)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
- if currentRemote!=remote||currentHigh!=high||currentBefore!=before||currentScan!=scanHigh{return errors.New("scan configuration changed")}
+ if currentRemote!=remote||currentHigh!=high||currentBefore!=before||currentScan!=scanHigh||currentMode!=mode||currentBoundary!=boundary||currentMask!=mask{return errors.New("scan configuration changed")}
  wait,err:=e.historyBudget(ctx,tx,a.ChatID);if err!=nil{return err};if wait{return tx.Commit(ctx)}
  for _,m:=range page.Media{
+  if !scopeAllows(mode,boundary,mask,m){continue}
   if err=e.ingest(ctx,tx,a.ChatID,account,kind,peerID,remote,m);err!=nil{return err}
  }
  scanHigh=max(scanHigh,int64(page.First))
@@ -243,13 +247,31 @@ func(e *Engine)ingest(ctx context.Context,tx pgx.Tx,chatID,account int64,kind st
 // advances a scan cursor. A new message is stored even when admission is full.
 func(e *Engine)IngestLive(ctx context.Context,event tgservice.LiveEvent)error{
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
- var chat,remote int64
- err=tx.QueryRow(ctx,`SELECT c.id,p.remote_id FROM telegram_chats c
+ var chat,remote,boundary int64;var mode string;var mask int
+ err=tx.QueryRow(ctx,`SELECT c.id,p.remote_id,p.backup_mode,coalesce(p.boundary_message_id,0),p.media_mask FROM telegram_chats c
  JOIN backup_policies p ON p.chat_id=c.id JOIN telegram_accounts a ON a.id=c.account_id
  JOIN storage_remotes r ON r.id=p.remote_id
  WHERE c.account_id=$1 AND c.peer_kind=$2 AND c.peer_id=$3 AND c.enabled AND p.enabled AND a.enabled AND r.enabled
- FOR UPDATE OF c,p`,event.AccountID,event.PeerKind,event.PeerID).Scan(&chat,&remote)
+ FOR UPDATE OF c,p`,event.AccountID,event.PeerKind,event.PeerID).Scan(&chat,&remote,&mode,&boundary,&mask)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
+ if mode=="history"||!scopeAllows(mode,boundary,mask,event.Media){return nil}
  if err=e.ingest(ctx,tx,chat,event.AccountID,event.PeerKind,event.PeerID,remote,event.Media);err!=nil{return err}
  return tx.Commit(ctx)
+}
+
+ // scopeAllows applies identical discovery filters to polling and live events.
+ // A document's MIME determines its category; unknown MIME is an ordinary file.
+func scopeAllows(mode string,boundary int64,mask int,m tgservice.Media)bool{
+ id:=int64(m.MessageID)
+ if mode=="new"&&id<=boundary||mode=="history"&&id>boundary{return false}
+ mime:=strings.ToLower(strings.TrimSpace(strings.SplitN(m.MIME,";",2)[0]))
+ bit:=8
+ switch{
+ case strings.HasPrefix(m.Key,"photo:")||strings.HasPrefix(mime,"image/"):bit=1
+ case strings.HasPrefix(mime,"video/"):bit=2
+ case strings.HasPrefix(mime,"audio/"):bit=4
+ case strings.HasPrefix(mime,"application/")||strings.HasPrefix(mime,"text/")||mime=="":bit=8
+ default:bit=16
+ }
+ return mask&bit!=0
 }
