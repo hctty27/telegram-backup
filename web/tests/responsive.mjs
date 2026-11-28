@@ -100,7 +100,7 @@ for(const [label,type,options] of cases){
   if(name==="tasks/5/retry"&&req.method()==="POST"){deferredTask={...deferredTask,state:"discovered"};return route.fulfill({json:{ok:true}});}
   if(["accounts","chats","storage"].includes(name)&&req.method()==="GET"){
    const params=new URL(req.url()).searchParams;
-   const source=name==="chats"?[chatPolicy,freshPolicy,...Array.from({length:123},(_,i)=>({id:String(300+i),title:"older-group-"+i,peer_kind:"chat",enabled:false,remote_id:null}))]:fixtures[name];
+   const source=name==="chats"?[chatPolicy,freshPolicy,...Array.from({length:123},(_,i)=>({id:String(300+i),title:"older-group-"+i,peer_kind:"chat",enabled:false,remote_id:null}))]:name==="storage"?[remote,...Array.from({length:123},(_,i)=>({id:String(500+i),name:"archive-"+i,kind:"drive",enabled:true}))]:fixtures[name];
    if(!params.has("limit"))return route.fulfill({json:source});
    const offset=Number(params.get("offset")),limit=Number(params.get("limit"));
    const search=(params.get("search")||"").toLowerCase(),state=params.get("state")||"";
@@ -112,7 +112,7 @@ for(const [label,type,options] of cases){
   }
   if(name==="chats/6/queue")return route.fulfill({json:{}});
   if(name==="chats/6/policy"&&req.method()==="PUT"){
-   const data=req.postDataJSON();assert.equal(data.backup_mode,"new");assert.equal(data.media_mask,30);assert.equal(data.enabled,true);
+   const data=req.postDataJSON();assert.equal(data.remote_id,"622");assert.equal(data.backup_mode,"new");assert.equal(data.media_mask,30);assert.equal(data.enabled,true);
    freshPolicy={...freshPolicy,...data};return route.fulfill({json:{ok:true}});
   }
   if(name==="chats/2/stop"&&req.method()==="POST"){
@@ -234,7 +234,10 @@ for(const [label,type,options] of cases){
     await page.getByRole("button",{name:"重新启动",exact:true}).click();
     await page.getByText("备份状态：已启用",{exact:true}).waitFor();
     await page.getByLabel("群组",{exact:true}).selectOption("6");
-    await page.getByLabel("云存储",{exact:true}).selectOption("4");
+    await page.getByLabel("搜索云存储",{exact:true}).fill("archive-122");
+    await page.getByLabel("云存储",{exact:true}).selectOption("622");
+    await page.getByLabel("搜索云存储",{exact:true}).fill("");
+    assert.equal(await page.getByLabel("云存储",{exact:true}).inputValue(),"622");
     await page.getByLabel("备份范围",{exact:true}).selectOption("new");
     await page.getByRole("checkbox",{name:"图片",exact:true}).uncheck();
     await page.getByRole("button",{name:"保存并启动备份",exact:true}).click();
