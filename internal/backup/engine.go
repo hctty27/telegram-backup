@@ -53,8 +53,11 @@ func(e *Engine)Handlers()queue.Handlers{
 // One sync worker and one server owner are required; the API does not enqueue
 // scans directly. Active River jobs prevent a second scan for the same chat.
 func(e *Engine)Schedule(ctx context.Context)error{
+ // Do not hold media locks while acquiring checkpoint locks. Discovery
+ // takes the chat/checkpoint locks first; separate transactions avoid
+ // an inverted lock order, with durable jobs committed at each boundary.
+ if err:=e.admitDownloads(ctx);err!=nil{return err}
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
- if err=e.admit(ctx,tx);err!=nil{return err}
  if _,err=tx.Exec(ctx,`INSERT INTO sync_checkpoints(chat_id)
  SELECT p.chat_id FROM backup_policies p JOIN telegram_chats c ON c.id=p.chat_id
  JOIN telegram_accounts a ON a.id=c.account_id JOIN storage_remotes r ON r.id=p.remote_id
@@ -79,6 +82,12 @@ func(e *Engine)Schedule(ctx context.Context)error{
  return tx.Commit(ctx)
 }
 
+func(e *Engine)admitDownloads(ctx context.Context)error{
+ tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
+ if err=e.admit(ctx,tx);err!=nil{return err}
+ return tx.Commit(ctx)
+}
+
 func(e *Engine)Sync(ctx context.Context,a queue.SyncArgs)error{
  var account,peerID,hash,remote,high,before,scanHigh int64
  var kind,mode string
@@ -96,6 +105,8 @@ func(e *Engine)Sync(ctx context.Context,a queue.SyncArgs)error{
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
  // Recheck policy and cursor before committing; changes made during network I/O
  // must not cause new discoveries to use a stale destination.
+ var chatLock int64
+ if err=tx.QueryRow(ctx,"SELECT id FROM telegram_chats WHERE id=$1 FOR UPDATE",a.ChatID).Scan(&chatLock);errors.Is(err,pgx.ErrNoRows){return nil}else if err!=nil{return err}
  var currentRemote,currentHigh,currentBefore,currentScan,currentBoundary int64
  var currentMode string;var currentMask int
  err=tx.QueryRow(ctx,`SELECT p.remote_id,s.incremental_high_water,coalesce(s.history_before_id,0),s.scan_high_water,p.backup_mode,coalesce(p.boundary_message_id,0),p.media_mask
@@ -249,6 +260,9 @@ func(e *Engine)ingest(ctx context.Context,tx pgx.Tx,chatID,account int64,kind st
 // advances a scan cursor. A new message is stored even when admission is full.
 func(e *Engine)IngestLive(ctx context.Context,event tgservice.LiveEvent)error{
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
+ var chatLock int64
+ err=tx.QueryRow(ctx,"SELECT id FROM telegram_chats WHERE account_id=$1 AND peer_kind=$2 AND peer_id=$3 FOR UPDATE",event.AccountID,event.PeerKind,event.PeerID).Scan(&chatLock)
+ if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
  var chat,remote,boundary int64;var mode string;var mask int
  err=tx.QueryRow(ctx,`SELECT c.id,p.remote_id,p.backup_mode,coalesce(p.boundary_message_id,0),p.media_mask FROM telegram_chats c
  JOIN backup_policies p ON p.chat_id=c.id JOIN telegram_accounts a ON a.id=c.account_id
