@@ -103,4 +103,15 @@ func TestDurablePipeline(t *testing.T){
  if err=pool.QueryRow(ctx,query,chat,43).Scan(&first);err!=nil{t.Fatal(err)}
  if err=pool.QueryRow(ctx,query,chat,44).Scan(&second);err!=nil{t.Fatal(err)}
  if path.Dir(first)!=path.Dir(second)||!strings.Contains(first,"/2026-11-28/235959_album_900/")||first==second||strings.Contains(second,"renamed"){t.Fatalf("album paths: %q %q",first,second)}
+ // An older photo variant must not be archived again after the selector upgrade.
+ photo:=event
+ photo.Media.MessageID=45
+ photo.Media.Key="photo:123:s"
+ photo.Media.Name="photo.jpg"
+ photo.Media.MIME="image/jpeg"
+ if err=e.IngestLive(ctx,photo);err!=nil{t.Fatal(err)}
+ photo.Media.Key="photo:123:y"
+ if err=e.IngestLive(ctx,photo);err!=nil{t.Fatal(err)}
+ var key string
+ if err=pool.QueryRow(ctx,"SELECT count(*),min(f.attachment_key) FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=$1 AND m.telegram_message_id=45",chat).Scan(&count,&key);err!=nil||count!=1||key!="photo:123:s"{t.Fatalf("legacy photo dedup: count=%d key=%q err=%v",count,key,err)}
 }

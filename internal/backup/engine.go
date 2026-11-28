@@ -205,6 +205,14 @@ func(e *Engine)ingest(ctx context.Context,tx pgx.Tx,chatID,account int64,kind st
   err=tx.QueryRow(ctx,`INSERT INTO messages(chat_id,telegram_message_id,sent_at) VALUES($1,$2,$3)
   ON CONFLICT(chat_id,telegram_message_id) DO UPDATE SET sent_at=EXCLUDED.sent_at RETURNING id`,chatID,m.MessageID,m.Date).Scan(&message)
   if err!=nil{return err}
+  // A photo's variant is part of its historical key. Do not create another
+  // archive object for the same photo merely because selection changed.
+  if strings.HasPrefix(m.Key,"photo:"){
+   prefix:=m.Key[:strings.LastIndex(m.Key,":")+1]
+   var exists bool
+   if err=tx.QueryRow(ctx,"SELECT EXISTS(SELECT 1 FROM media_files WHERE message_id=$1 AND left(attachment_key,length($2::text))=$2)",message,prefix).Scan(&exists);err!=nil{return err}
+   if exists{return nil}
+  }
   var size any=m.Size
   state:="discovered"
   if m.Size<=0{size=nil;state="blocked"}else if m.Size>e.MaxFile{state="blocked"}

@@ -44,29 +44,78 @@ func(s *Service)ImportChats(ctx context.Context,account int64)(int,error){
  return count,err
 }
 
-func extract(e messages.Elem)(Media,bool){
- msg,ok:=e.Msg.(*tg.Message);if !ok{return Media{},false}
- file,ok:=e.File();if !ok{return Media{},false}
- m:=Media{MessageID:msg.ID,GroupedID:msg.GroupedID,Date:time.Unix(int64(msg.Date),0).UTC(),Name:file.Name,MIME:file.MIMEType}
- switch loc:=file.Location.(type){
- case *tg.InputDocumentFileLocation:
-  doc,ok:=e.Document();if !ok{return Media{},false}
-  m.Key=fmt.Sprintf("document:%d",loc.ID);m.Size=doc.Size
- case *tg.InputPhotoFileLocation:
-  photo,ok:=e.Photo();if !ok{return Media{},false}
-  m.Key=fmt.Sprintf("photo:%d:%s",loc.ID,loc.ThumbSize)
-  for _,raw:=range photo.Sizes{
-   switch size:=raw.(type){
-   case *tg.PhotoSize:if size.Type==loc.ThumbSize{m.Size=int64(size.Size)}
-   case *tg.PhotoSizeProgressive:if size.Type==loc.ThumbSize{for _,n:=range size.Sizes{if int64(n)>m.Size{m.Size=int64(n)}}}
-   case *tg.PhotoCachedSize:if size.Type==loc.ThumbSize{m.Size=int64(len(size.Bytes))}
-   }
-  }
- default:return Media{},false
- }
- if m.Name==""{m.Name=fmt.Sprintf("message-%d.bin",msg.ID)}
- return m,true
+// photoVariant identifies a downloadable, full image representation. Stripped
+// and vector previews are not downloadable photographs.
+type photoVariant struct {
+ kind string
+ pixels, size int64
+ cropped bool
 }
+
+func selectPhoto(sizes []tg.PhotoSizeClass, requested string) (photoVariant, bool) {
+ var best photoVariant
+ for _, raw := range sizes {
+  var v photoVariant
+  var w,h int
+  switch p := raw.(type) {
+  case *tg.PhotoSize:
+   v.kind,w,h,v.size=p.Type,p.W,p.H,int64(p.Size)
+  case *tg.PhotoCachedSize:
+   v.kind,w,h,v.size=p.Type,p.W,p.H,int64(len(p.Bytes))
+  case *tg.PhotoSizeProgressive:
+   v.kind,w,h=p.Type,p.W,p.H
+   for _,n:=range p.Sizes {if int64(n)>v.size {v.size=int64(n)}}
+  default:
+   continue
+  }
+  if v.kind==""||w<=0||h<=0||v.size<=0||(requested!=""&&v.kind!=requested){continue}
+  v.pixels=int64(w)*int64(h)
+  // Prefer the original composition over Telegram's square cropped previews.
+  v.cropped=v.kind=="a"||v.kind=="b"||v.kind=="c"||v.kind=="d"
+  if best.kind=="" || (best.cropped&&!v.cropped) ||
+   (best.cropped==v.cropped && (v.pixels>best.pixels ||
+    (v.pixels==best.pixels && (v.size>best.size ||
+     (v.size==best.size && v.kind<best.kind))))) {best=v}
+ }
+ return best,best.kind!=""
+}
+
+// resolveMedia uses the same location for metadata and download. A stored
+// legacy photo key pins the previous variant, preserving pending/resumed jobs.
+func resolveMedia(e messages.Elem, requestedKey string)(Media,tg.InputFileLocationClass,bool){
+ msg,ok:=e.Msg.(*tg.Message);if !ok{return Media{},nil,false}
+ m:=Media{MessageID:msg.ID,GroupedID:msg.GroupedID,Date:time.Unix(int64(msg.Date),0).UTC()}
+ if photo,ok:=e.Photo();ok{
+  prefix:=fmt.Sprintf("photo:%d:",photo.ID)
+  requested:=""
+  if requestedKey!="" {
+   if !strings.HasPrefix(requestedKey,prefix){return Media{},nil,false}
+   requested=strings.TrimPrefix(requestedKey,prefix)
+   if requested==""{return Media{},nil,false}
+  }
+  v,ok:=selectPhoto(photo.Sizes,requested);if !ok{return Media{},nil,false}
+  m.Key=prefix+v.kind
+  m.Size=v.size
+  m.Name=fmt.Sprintf("photo%d_%s.jpg",photo.ID,time.Unix(int64(photo.Date),0).Format("2006-01-02_15-04-05"))
+  m.MIME="image/jpeg"
+  return m,photo.AsInputPhotoFileLocation(v.kind),true
+ }
+ file,ok:=e.File();if !ok{return Media{},nil,false}
+ loc,ok:=file.Location.(*tg.InputDocumentFileLocation);if !ok{return Media{},nil,false}
+ doc,ok:=e.Document();if !ok{return Media{},nil,false}
+ m.Key=fmt.Sprintf("document:%d",loc.ID)
+ if requestedKey!=""&&m.Key!=requestedKey{return Media{},nil,false}
+ m.Size=doc.Size
+ m.Name,m.MIME=file.Name,file.MIMEType
+ if m.Name==""{m.Name=fmt.Sprintf("message-%d.bin",msg.ID)}
+ return m,loc,true
+}
+
+func extract(e messages.Elem)(Media,bool){
+ m,_,ok:=resolveMedia(e,"")
+ return m,ok
+}
+
 
 type Page struct{Media []Media;First,Last int;Count int;Complete bool}
 var errPage=errors.New("history page limit")
@@ -99,9 +148,8 @@ func(s *Service)Fetch(ctx context.Context,account int64,peer tg.InputPeerClass,m
  return s.Authorized(ctx,account,func(ctx context.Context,c *gotd.Client)error{
   list,err:=query.Messages(c.API()).GetMessagesWithEntities(ctx,peer,msgID);if err!=nil{return err}
   for _,e:=range list{
-   m,ok:=extract(e);if !ok||m.MessageID!=msgID||m.Key!=key||m.Size!=expected||!samePeer(peer,e.Peer){continue}
-   file,_:=e.File()
-   _,err=c.Download(file.Location).WithSize(expected).WithVerify(true).WithOffset(offset).Stream(ctx,w);return err
+   m,loc,ok:=resolveMedia(e,key);if !ok||m.MessageID!=msgID||m.Key!=key||m.Size!=expected||!samePeer(peer,e.Peer){continue}
+   _,err=c.Download(loc).WithSize(expected).WithVerify(true).WithOffset(offset).Stream(ctx,w);return err
   }
   return errors.New("media missing or changed since discovery")
  })
