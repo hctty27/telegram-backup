@@ -105,7 +105,7 @@ func(a *Actions)Routes(r chi.Router){
  })
  r.Put("/chats/{id}/policy",func(w http.ResponseWriter,r *http.Request){
   id,err:=idParam(r)
-  var req struct{RemoteID string `json:"remote_id"`;Enabled bool `json:"enabled"`;Interval int `json:"scan_interval_seconds"`}
+  var req struct{RemoteID string `json:"remote_id"`;Enabled bool `json:"enabled"`;Interval int `json:"scan_interval_seconds"`;DownloadEnabled *bool `json:"download_enabled"`;UploadEnabled *bool `json:"upload_enabled"`}
   if err!=nil||decode(w,r,&req)!=nil||req.Interval<60||req.Interval>86400{fail(w);return}
   remote,err:=strconv.ParseInt(req.RemoteID,10,64);if err!=nil||remote<=0{fail(w);return}
   tx,err:=a.Pool.Begin(r.Context());if err!=nil{fail(w);return};defer tx.Rollback(r.Context())
@@ -115,14 +115,20 @@ func(a *Actions)Routes(r chi.Router){
   err=tx.QueryRow(r.Context(),"SELECT remote_id FROM backup_policies WHERE chat_id=$1 FOR UPDATE",id).Scan(&existing)
   if err!=nil&&!errors.Is(err,pgx.ErrNoRows){fail(w);return}
   if existing!=0&&existing!=remote{http.Error(w,"destination is immutable for an existing backup policy",409);return}
-  tag,err:=tx.Exec(r.Context(),`INSERT INTO backup_policies(chat_id,remote_id,enabled,scan_interval_seconds)
-  SELECT c.id,s.id,$3,$4 FROM telegram_chats c JOIN telegram_accounts a ON a.id=c.account_id
+  tag,err:=tx.Exec(r.Context(),`INSERT INTO backup_policies(chat_id,remote_id,enabled,scan_interval_seconds,download_enabled,upload_enabled)
+  SELECT c.id,s.id,$3,$4,coalesce($5::boolean,true),coalesce($6::boolean,true) FROM telegram_chats c JOIN telegram_accounts a ON a.id=c.account_id
   CROSS JOIN storage_remotes s WHERE c.id=$1 AND s.id=$2 AND a.enabled AND s.enabled
-  ON CONFLICT(chat_id) DO UPDATE SET enabled=EXCLUDED.enabled,scan_interval_seconds=EXCLUDED.scan_interval_seconds`,id,remote,req.Enabled,req.Interval)
+  ON CONFLICT(chat_id) DO UPDATE SET enabled=EXCLUDED.enabled,scan_interval_seconds=EXCLUDED.scan_interval_seconds,
+  download_enabled=coalesce($5::boolean,backup_policies.download_enabled),upload_enabled=coalesce($6::boolean,backup_policies.upload_enabled)`,id,remote,req.Enabled,req.Interval,req.DownloadEnabled,req.UploadEnabled)
   if err!=nil||tag.RowsAffected()!=1{fail(w);return}
   if _,err=tx.Exec(r.Context(),"UPDATE telegram_chats SET enabled=$2 WHERE id=$1",id,req.Enabled);err!=nil{fail(w);return}
   if _,err=tx.Exec(r.Context(),"INSERT INTO sync_checkpoints(chat_id) VALUES($1) ON CONFLICT(chat_id) DO UPDATE SET next_scan_at=now()",id);err!=nil{fail(w);return}
   if tx.Commit(r.Context())!=nil{fail(w);return};reply(w,map[string]bool{"ok":true})
+ })
+ r.Get("/chats/{id}/queue",func(w http.ResponseWriter,r *http.Request){
+  id,err:=idParam(r);if err!=nil{fail(w);return}
+  ctx,cancel:=context.WithTimeout(r.Context(),5*time.Second);defer cancel()
+  stats,err:=a.Engine.ChatQueueStats(ctx,id);if err!=nil{http.Error(w,"queue statistics unavailable",503);return};reply(w,stats)
  })
  r.Post("/chats/{id}/sync",func(w http.ResponseWriter,r *http.Request){
   id,err:=idParam(r);if err!=nil{fail(w);return}

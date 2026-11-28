@@ -52,6 +52,7 @@ func(e *Engine)Handlers()queue.Handlers{
 // scans directly. Active River jobs prevent a second scan for the same chat.
 func(e *Engine)Schedule(ctx context.Context)error{
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
+ if err=e.admit(ctx,tx);err!=nil{return err}
  if _,err=tx.Exec(ctx,`INSERT INTO sync_checkpoints(chat_id)
  SELECT p.chat_id FROM backup_policies p JOIN telegram_chats c ON c.id=p.chat_id
  JOIN telegram_accounts a ON a.id=c.account_id JOIN storage_remotes r ON r.id=p.remote_id
@@ -98,6 +99,7 @@ func(e *Engine)Sync(ctx context.Context,a queue.SyncArgs)error{
  FOR UPDATE OF p,s,c`,a.ChatID).Scan(&currentRemote,&currentHigh,&currentBefore,&currentScan)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
  if currentRemote!=remote||currentHigh!=high||currentBefore!=before||currentScan!=scanHigh{return errors.New("scan configuration changed")}
+ wait,err:=e.historyBudget(ctx,tx,a.ChatID);if err!=nil{return err};if wait{return tx.Commit(ctx)}
  for _,m:=range page.Media{
   if err=e.ingest(ctx,tx,a.ChatID,account,kind,peerID,remote,m);err!=nil{return err}
  }
@@ -123,11 +125,13 @@ func safeName(name string)string{
 func(e *Engine)Download(ctx context.Context,a queue.DownloadArgs)error{
  var account,peerID,hash,msgID,expected int64
  var kind,key,state string
+ var enabled bool
  err:=e.Pool.QueryRow(ctx,`SELECT c.account_id,c.peer_kind,c.peer_id,coalesce(c.access_hash,0),m.telegram_message_id,
- f.attachment_key,coalesce(f.expected_bytes,0),f.state FROM media_files f JOIN messages m ON m.id=f.message_id
- JOIN telegram_chats c ON c.id=m.chat_id WHERE f.id=$1`,a.MediaID).Scan(&account,&kind,&peerID,&hash,&msgID,&key,&expected,&state)
+ f.attachment_key,coalesce(f.expected_bytes,0),f.state,coalesce(p.download_enabled,true) FROM media_files f JOIN messages m ON m.id=f.message_id
+ JOIN telegram_chats c ON c.id=m.chat_id LEFT JOIN backup_policies p ON p.chat_id=c.id WHERE f.id=$1`,a.MediaID).Scan(&account,&kind,&peerID,&hash,&msgID,&key,&expected,&state,&enabled)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
  if state!="discovered"&&state!="downloading"&&state!="retry_wait"{return nil}
+ if err=transferPaused(enabled);err!=nil{return err}
  if expected<=0||expected>e.MaxFile{
   _,err=e.Pool.Exec(ctx,"UPDATE media_files SET state='blocked',last_error='file exceeds staging quota or size unknown',updated_at=now() WHERE id=$1",a.MediaID);return err
  }
@@ -168,9 +172,11 @@ func(e *Engine)Download(ctx context.Context,a queue.DownloadArgs)error{
 func(e *Engine)Upload(ctx context.Context,a queue.UploadArgs)error{
  var media,expected int64
  var local,remote,key,state string
- err:=e.Pool.QueryRow(ctx,`SELECT f.id,coalesce(f.expected_bytes,0),coalesce(f.local_path,''),r.name,p.remote_path,p.state
- FROM media_replicas p JOIN media_files f ON f.id=p.media_id JOIN storage_remotes r ON r.id=p.remote_id WHERE p.id=$1`,a.ReplicaID).Scan(&media,&expected,&local,&remote,&key,&state)
+ var enabled bool
+ err:=e.Pool.QueryRow(ctx,`SELECT f.id,coalesce(f.expected_bytes,0),coalesce(f.local_path,''),r.name,p.remote_path,p.state,coalesce(b.upload_enabled,true)
+ FROM media_replicas p JOIN media_files f ON f.id=p.media_id JOIN messages m ON m.id=f.message_id LEFT JOIN backup_policies b ON b.chat_id=m.chat_id JOIN storage_remotes r ON r.id=p.remote_id WHERE p.id=$1`,a.ReplicaID).Scan(&media,&expected,&local,&remote,&key,&state,&enabled)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err};if state=="verified"{return nil}
+ if err=transferPaused(enabled);err!=nil{return err}
  if local!=filepath.Join(e.Root,fmt.Sprintf("%d.media",media)){return errors.New("unexpected staging path")}
  info,err:=os.Lstat(local);if err!=nil||!info.Mode().IsRegular()||info.Size()!=expected{return errors.New("staged file missing or changed")}
  if _,err=e.Pool.Exec(ctx,"UPDATE media_files SET state='uploading',updated_at=now() WHERE id=$1 AND state IN ('downloaded','uploading','verifying')",media);err!=nil{return err}
@@ -224,13 +230,13 @@ func(e *Engine)ingest(ctx context.Context,tx pgx.Tx,chatID,account int64,kind st
   key:=fmt.Sprintf("%s/%d-%d-%s",directory,m.MessageID,media,safeName(m.Name))
   err=tx.QueryRow(ctx,`INSERT INTO media_replicas(media_id,remote_id,remote_path) VALUES($1,$2,$3) RETURNING id`,media,remote,key).Scan(&replica)
   if err!=nil{return err}
-  if state=="discovered"{if err=queue.EnqueueTx(ctx,e.Jobs,tx,queue.DownloadArgs{MediaID:media});err!=nil{return err}}
+  // The scheduler admits durable discoveries to the bounded download queue.
 
  return nil
 }
 
 // IngestLive shares the history ingestion transaction and unique keys but never
-// advances a scan cursor. A new message can be queued while old history scans.
+// advances a scan cursor. A new message is stored even when admission is full.
 func(e *Engine)IngestLive(ctx context.Context,event tgservice.LiveEvent)error{
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
  var chat,remote int64
