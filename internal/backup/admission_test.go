@@ -22,7 +22,7 @@ func TestFairAdmissionDatabase(t *testing.T){
  tx,err:=pool.Begin(ctx);if err!=nil{t.Fatal(err)};defer tx.Rollback(context.Background())
  // Isolate the test from other integration cases without modifying their
  // committed state or the database outside this transaction.
- if _,err=tx.Exec(ctx,"UPDATE backup_policies SET download_enabled=false");err!=nil{t.Fatal(err)}
+ if _,err=tx.Exec(ctx,"UPDATE backup_policies SET enabled=false,download_enabled=false,upload_enabled=false,stopped_at=NULL,desired_state='paused'");err!=nil{t.Fatal(err)}
  if _,err=tx.Exec(ctx,`INSERT INTO system_settings(key,value) VALUES('download_admission','{"download_window":4,"chat_download_window":2,"history_priority_age_seconds":300}'::jsonb) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`);err!=nil{t.Fatal(err)}
  var account,remote int64
  if err=tx.QueryRow(ctx,"INSERT INTO telegram_accounts(api_id,api_hash_ciphertext,enabled) VALUES(123,decode('','hex'),true) RETURNING id").Scan(&account);err!=nil{t.Fatal(err)}
@@ -31,7 +31,7 @@ func TestFairAdmissionDatabase(t *testing.T){
  for peer:=int64(1);peer<=3;peer++{
   var chat int64
   if err=tx.QueryRow(ctx,"INSERT INTO telegram_chats(account_id,peer_kind,peer_id,title,enabled) VALUES($1,'chat',$2,'fair',true) RETURNING id",account,peer).Scan(&chat);err!=nil{t.Fatal(err)}
-  if _,err=tx.Exec(ctx,"INSERT INTO backup_policies(chat_id,remote_id,enabled) VALUES($1,$2,true)",chat,remote);err!=nil{t.Fatal(err)}
+  if _,err=tx.Exec(ctx,"INSERT INTO backup_policies(chat_id,remote_id,enabled,desired_state) VALUES($1,$2,true,'running')",chat,remote);err!=nil{t.Fatal(err)}
   for n:=1;n<=3;n++{
    var message,media int64
    if err=tx.QueryRow(ctx,"INSERT INTO messages(chat_id,telegram_message_id,sent_at) VALUES($1,$2,now()) RETURNING id",chat,n).Scan(&message);err!=nil{t.Fatal(err)}
