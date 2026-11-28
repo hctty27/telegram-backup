@@ -84,7 +84,15 @@ for(const [label,type,options] of cases){
    postAccount=data.name==="Test account"&&data.api_id===123&&data.api_hash.length===32;
    return route.fulfill({json:{id:"1"}});
   }
-  if(name==="tasks")return route.fulfill({json:[task,deferredTask]});
+  if(name==="tasks"||name==="archive"){
+   const params=new URL(req.url()).searchParams;
+   const source=name==="tasks"?[task,deferredTask,...Array.from({length:123},(_,i)=>({...task,id:String(100+i),filename:"history-"+i+".mp4",state:"discovered",queue_state:null}))]:fixtures.archive;
+   if(!params.has("limit"))return route.fulfill({json:source.slice(0,100)});
+   const search=params.get("search")||"",state=params.get("state")||"";
+   const filtered=source.filter(r=>(!search||r.filename.toLowerCase().includes(search.toLowerCase()))&&(!state||r.state===state));
+   const offset=Number(params.get("offset")),limit=Number(params.get("limit"));
+   return route.fulfill({json:{rows:filtered.slice(offset,offset+limit),total:filtered.length}});
+  }
   if(name==="tasks/5/cancel"&&req.method()==="POST"){deferredTask={...deferredTask,state:"cancelled"};return route.fulfill({json:{ok:true}});}
   if(name==="tasks/5/retry"&&req.method()==="POST"){deferredTask={...deferredTask,state:"discovered"};return route.fulfill({json:{ok:true}});}
   if(name==="chats")return route.fulfill({json:[chatPolicy]});
@@ -156,6 +164,12 @@ for(const [label,type,options] of cases){
     await page.getByLabel("选择失败任务").selectOption("5");
     await page.getByRole("button",{name:"重试",exact:true}).click();
     await page.getByText("已重新入队",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"下一页",exact:true}).click();
+    await page.getByText("26–50 / 125（全库匹配）",{exact:true}).waitFor();
+    await page.getByRole("searchbox",{name:"搜索记录"}).fill("history-122.mp4");
+    await page.getByText("1–1 / 1（全库匹配）",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"重置筛选",exact:true}).click();
+    await page.getByText("1–25 / 125（全库匹配）",{exact:true}).waitFor();
     await noOverflow(page,label+" task cancellation");
    }
    if(name==="群组管理"){
