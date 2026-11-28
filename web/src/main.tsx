@@ -31,7 +31,7 @@ function value(key:string,v:Row[string]){if(v===null||v===undefined)return "—"
 function DataView({page}:{page:DataPage}){
  const caps=useCapabilities()
  const [search,setSearch]=useState(""),[filter,setFilter]=useState(""),[offset,setOffset]=useState(0),[pageSize,setPageSize]=useState(25)
- const serverPage=page==="tasks"||page==="archive"
+ const serverPage=page!=="overview"
  const [querySearch,setQuerySearch]=useState("")
  useEffect(()=>{const t=setTimeout(()=>setQuerySearch(search.trim()),250);return ()=>clearTimeout(t)},[search])
  const q=useQuery({queryKey:serverPage?[page,querySearch,filter,offset,pageSize]:[page],queryFn:({signal})=>load<Overview|Row[]|MediaPage>(page,signal,serverPage?new URLSearchParams({limit:String(pageSize),offset:String(offset*pageSize),search:querySearch,state:filter}):undefined),refetchInterval:5000,placeholderData:previous=>previous})
@@ -46,9 +46,8 @@ function DataView({page}:{page:DataPage}){
  }
  const rows=(serverPage?(mediaPage?.rows||[]):q.data as Row[]).map(row=>page==="chats"?{...row,backup_state:backupState(row)} as Row:row), fields=columns[page]
  const stateField=page==="tasks"||page==="archive"?"state":page==="chats"?"backup_state":page==="accounts"||page==="storage"?"enabled":""
- const choices=serverPage?(page==="archive"?["completed"]:["discovered","downloading","downloaded","uploading","verifying","cleanup_pending","retry_wait","failed","blocked","cancel_requested","cancelled"]):Array.from(new Set(rows.map(r=>String(r[stateField]??"")).filter(Boolean))).sort()
- const needle=search.trim().toLocaleLowerCase()
- const filtered=serverPage?rows:rows.filter(r=>(!filter||String(r[stateField])===filter)&&(!needle||fields.some(([key])=>(String(r[key]??"")+" "+value(key,r[key])+" "+(states[String(r[key])]||"")).toLocaleLowerCase().includes(needle))))
+ const choices=page==="archive"?["completed"]:page==="tasks"?["discovered","downloading","downloaded","uploading","verifying","cleanup_pending","retry_wait","failed","blocked","cancel_requested","cancelled"]:page==="chats"?["未配置","已启用","暂停中","已暂停","停止中","已停止","已完成","旧策略部分启用"]:["true","false"]
+ const filtered=rows
  const total=serverPage?(mediaPage?.total||0):filtered.length
  const totalPages=Math.max(1,Math.ceil(total/pageSize)), current=serverPage?offset:Math.min(offset,totalPages-1)
  const visible=serverPage?rows:filtered.slice(current*pageSize,(current+1)*pageSize)
@@ -56,7 +55,7 @@ function DataView({page}:{page:DataPage}){
  return <div className="space-y-5">{!q.isPlaceholderData&&<AdminControls page={page} rows={rows}/>}{page==="tasks"&&<LiveMonitor enabled={!!caps.data?.workers_enabled}/>}<Card className="min-w-0 overflow-hidden">
  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border p-4 sm:p-5"><h2 className="font-medium">{pages.find(p=>p.key===page)?.label}</h2><span className="text-xs text-muted-foreground">{serverPage?(q.isPlaceholderData?"正在查询…":"匹配 "+total.toLocaleString()+" 条 · 全库查询"):"最近 "+rows.length+" 条 · 匹配 "+filtered.length+" 条"}</span></div>
  <div className="grid gap-2 border-b border-border p-4 sm:flex sm:flex-wrap sm:items-center">
- <label className="min-w-0 flex-1"><span className="sr-only">搜索记录</span><input className="record-control w-full" type="search" placeholder={serverPage?"搜索文件名或群组":"搜索当前记录"} maxLength={128} value={search} onChange={e=>{setSearch(e.target.value);setOffset(0)}}/></label>
+ <label className="min-w-0 flex-1"><span className="sr-only">搜索记录</span><input className="record-control w-full" type="search" placeholder={page==="chats"?"搜索群组名称":page==="accounts"?"搜索账号备注":page==="storage"?"搜索云存储名称":"搜索文件名或群组"} maxLength={128} value={search} onChange={e=>{setSearch(e.target.value);setOffset(0)}}/></label>
  {stateField&&<label><span className="sr-only">筛选状态</span><select className="record-control w-full sm:w-auto" value={filter} onChange={e=>{setFilter(e.target.value);setOffset(0)}}><option value="">全部状态</option>{choices.map(c=><option key={c} value={c}>{fieldLabel(c)}</option>)}{filter&&!choices.includes(filter)&&<option value={filter}>{fieldLabel(filter)}</option>}</select></label>}
  <button className="record-control" onClick={()=>{setSearch("");setFilter("");setOffset(0)}} disabled={!search&&!filter}>重置筛选</button>
  </div>
