@@ -61,11 +61,11 @@ func(e *Engine)Schedule(ctx context.Context)error{
  if _,err=tx.Exec(ctx,`INSERT INTO sync_checkpoints(chat_id)
  SELECT p.chat_id FROM backup_policies p JOIN telegram_chats c ON c.id=p.chat_id
  JOIN telegram_accounts a ON a.id=c.account_id JOIN storage_remotes r ON r.id=p.remote_id
- WHERE p.enabled AND c.enabled AND a.enabled AND r.enabled ON CONFLICT DO NOTHING`);err!=nil{return err}
+ WHERE (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.enabled) AND c.enabled AND a.enabled AND r.enabled ON CONFLICT DO NOTHING`);err!=nil{return err}
  rows,err:=tx.Query(ctx,`SELECT s.chat_id FROM sync_checkpoints s
  JOIN backup_policies p ON p.chat_id=s.chat_id JOIN telegram_chats c ON c.id=s.chat_id
  JOIN telegram_accounts a ON a.id=c.account_id JOIN storage_remotes r ON r.id=p.remote_id
- WHERE s.next_scan_at<=now() AND p.enabled AND c.enabled AND a.enabled AND r.enabled
+ WHERE s.next_scan_at<=now() AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.enabled) AND c.enabled AND a.enabled AND r.enabled
  AND (p.backup_mode<>'history' OR NOT s.history_complete)
  AND NOT EXISTS(SELECT 1 FROM river_job j WHERE j.kind='telegram_sync'
  AND j.args->>'chat_id'=s.chat_id::text AND j.state IN ('available','pending','running','retryable','scheduled'))
@@ -97,7 +97,7 @@ func(e *Engine)Sync(ctx context.Context,a queue.SyncArgs)error{
  s.incremental_high_water,coalesce(s.history_before_id,0),s.scan_high_water,p.backup_mode,coalesce(p.boundary_message_id,0),p.media_mask
  FROM telegram_chats c JOIN telegram_accounts a ON a.id=c.account_id JOIN backup_policies p ON p.chat_id=c.id
  JOIN storage_remotes r ON r.id=p.remote_id JOIN sync_checkpoints s ON s.chat_id=c.id
- WHERE c.id=$1 AND c.enabled AND a.enabled AND p.enabled AND r.enabled AND (p.backup_mode<>'history' OR NOT s.history_complete)`,a.ChatID).Scan(&account,&kind,&peerID,&hash,&remote,&interval,&high,&before,&scanHigh,&mode,&boundary,&mask)
+ WHERE c.id=$1 AND c.enabled AND a.enabled AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.enabled) AND r.enabled AND (p.backup_mode<>'history' OR NOT s.history_complete)`,a.ChatID).Scan(&account,&kind,&peerID,&hash,&remote,&interval,&high,&before,&scanHigh,&mode,&boundary,&mask)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
  peer,err:=tgservice.Peer(kind,peerID,hash);if err!=nil{return err}
  page,err:=e.Telegram.ReadPage(ctx,account,peer,int(high),int(before))
@@ -111,7 +111,7 @@ func(e *Engine)Sync(ctx context.Context,a queue.SyncArgs)error{
  var currentMode string;var currentMask int
  err=tx.QueryRow(ctx,`SELECT p.remote_id,s.incremental_high_water,coalesce(s.history_before_id,0),s.scan_high_water,p.backup_mode,coalesce(p.boundary_message_id,0),p.media_mask
  FROM backup_policies p JOIN sync_checkpoints s ON s.chat_id=p.chat_id
- JOIN telegram_chats c ON c.id=p.chat_id WHERE p.chat_id=$1 AND p.enabled AND c.enabled AND (p.backup_mode<>'history' OR NOT s.history_complete)
+ JOIN telegram_chats c ON c.id=p.chat_id WHERE p.chat_id=$1 AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.enabled) AND c.enabled AND (p.backup_mode<>'history' OR NOT s.history_complete)
  FOR UPDATE OF p,s,c`,a.ChatID).Scan(&currentRemote,&currentHigh,&currentBefore,&currentScan,&currentMode,&currentBoundary,&currentMask)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
  if currentRemote!=remote||currentHigh!=high||currentBefore!=before||currentScan!=scanHigh||currentMode!=mode||currentBoundary!=boundary||currentMask!=mask{return errors.New("scan configuration changed")}
@@ -146,7 +146,7 @@ func(e *Engine)Download(ctx context.Context,a queue.DownloadArgs)error{
  var kind,key,state string
  var enabled,cancelled bool
  err:=e.Pool.QueryRow(ctx,`SELECT c.account_id,c.peer_kind,c.peer_id,coalesce(c.access_hash,0),m.telegram_message_id,
- f.attachment_key,coalesce(f.expected_bytes,0),f.state,coalesce(p.download_enabled,true),f.cancelled_at IS NOT NULL FROM media_files f JOIN messages m ON m.id=f.message_id
+ f.attachment_key,coalesce(f.expected_bytes,0),f.state,coalesce(p.desired_state='running' OR p.desired_state='legacy_partial' AND p.download_enabled,false),f.cancelled_at IS NOT NULL FROM media_files f JOIN messages m ON m.id=f.message_id
  JOIN telegram_chats c ON c.id=m.chat_id LEFT JOIN backup_policies p ON p.chat_id=c.id WHERE f.id=$1`,a.MediaID).Scan(&account,&kind,&peerID,&hash,&msgID,&key,&expected,&state,&enabled,&cancelled)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
  if cancelled{return cancelledTransfer()}
@@ -193,7 +193,7 @@ func(e *Engine)Upload(ctx context.Context,a queue.UploadArgs)error{
  var media,expected int64
  var local,remote,key,state string
  var enabled,cancelled bool
- err:=e.Pool.QueryRow(ctx,`SELECT f.id,coalesce(f.expected_bytes,0),coalesce(f.local_path,''),r.name,p.remote_path,p.state,coalesce(b.upload_enabled,true),f.cancelled_at IS NOT NULL
+ err:=e.Pool.QueryRow(ctx,`SELECT f.id,coalesce(f.expected_bytes,0),coalesce(f.local_path,''),r.name,p.remote_path,p.state,coalesce(b.desired_state='running' OR b.desired_state='legacy_partial' AND b.upload_enabled,false),f.cancelled_at IS NOT NULL
  FROM media_replicas p JOIN media_files f ON f.id=p.media_id JOIN messages m ON m.id=f.message_id LEFT JOIN backup_policies b ON b.chat_id=m.chat_id JOIN storage_remotes r ON r.id=p.remote_id WHERE p.id=$1`,a.ReplicaID).Scan(&media,&expected,&local,&remote,&key,&state,&enabled,&cancelled)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err};if cancelled{return cancelledTransfer()};if state=="verified"{return nil}
  if err=transferPaused(enabled);err!=nil{return err}
@@ -267,7 +267,7 @@ func(e *Engine)IngestLive(ctx context.Context,event tgservice.LiveEvent)error{
  err=tx.QueryRow(ctx,`SELECT c.id,p.remote_id,p.backup_mode,coalesce(p.boundary_message_id,0),p.media_mask FROM telegram_chats c
  JOIN backup_policies p ON p.chat_id=c.id JOIN telegram_accounts a ON a.id=c.account_id
  JOIN storage_remotes r ON r.id=p.remote_id
- WHERE c.account_id=$1 AND c.peer_kind=$2 AND c.peer_id=$3 AND c.enabled AND p.enabled AND a.enabled AND r.enabled
+ WHERE c.account_id=$1 AND c.peer_kind=$2 AND c.peer_id=$3 AND c.enabled AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.enabled) AND a.enabled AND r.enabled
  FOR UPDATE OF c,p`,event.AccountID,event.PeerKind,event.PeerID).Scan(&chat,&remote,&mode,&boundary,&mask)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
  if mode=="history"||!scopeAllows(mode,boundary,mask,event.Media){return nil}
