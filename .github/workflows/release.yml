@@ -108,6 +108,11 @@ jobs:
           curl -fsS http://127.0.0.1:8080/api/health
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/overview)" = 401
           curl -fsS -H "Authorization: Bearer $TGB_ADMIN_TOKEN" http://127.0.0.1:8080/api/overview | jq -e '.accounts == 0 and .completed == 0'
+          # Check the actual SQL-backed list routes, not only mock browser fixtures.
+          for resource in accounts chats tasks archive storage; do
+            curl -fsS -H "Authorization: Bearer $TGB_ADMIN_TOKEN" "http://127.0.0.1:8080/api/$resource?limit=25&offset=0" | jq -e '.rows == [] and .total == 0'
+            curl -fsS -H "Authorization: Bearer $TGB_ADMIN_TOKEN" "http://127.0.0.1:8080/api/$resource" | jq -e '. == []'
+          done
           curl -fsS http://127.0.0.1:8080/ | grep -q 'TelegramBackup'
           base=http://127.0.0.1:8080/api
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TGB_ADMIN_TOKEN" "$base/auth/login")" = 403
