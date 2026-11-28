@@ -84,6 +84,15 @@ func TestDurablePipeline(t *testing.T){
  var count int
  if err=pool.QueryRow(ctx,"SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=$1",chat).Scan(&count);err!=nil||count!=1{t.Fatalf("media dedup: count=%d err=%v",count,err)}
  if err=pool.QueryRow(ctx,"SELECT f.id,p.id FROM media_files f JOIN messages m ON m.id=f.message_id JOIN media_replicas p ON p.media_id=f.id WHERE m.chat_id=$1",chat).Scan(&media,&replica);err!=nil{t.Fatal(err)}
+ // A cancelled discovery remains deduplicated and cannot be admitted or downloaded.
+ if _,err=pool.Exec(ctx,"UPDATE media_files SET cancelled_at=now() WHERE id=$1",media);err!=nil{t.Fatal(err)}
+ if err=e.IngestLive(ctx,event);err!=nil{t.Fatal(err)}
+ if err=e.Schedule(ctx);err!=nil{t.Fatal(err)}
+ if err=e.Download(ctx,queue.DownloadArgs{MediaID:media});err!=nil{t.Fatal(err)}
+ var cancelledAdmitted bool;var cancelledState string
+ if err=pool.QueryRow(ctx,"SELECT download_enqueued,state FROM media_files WHERE id=$1",media).Scan(&cancelledAdmitted,&cancelledState);err!=nil||cancelledAdmitted||cancelledState!="discovered"{t.Fatalf("cancelled discovery advanced: %v %s %v",cancelledAdmitted,cancelledState,err)}
+ stats,err:=e.ChatQueueStats(ctx,chat);if err!=nil||stats.Cancelled!=1||stats.WaitingDownload!=0||stats.PendingBytes!=0{t.Fatalf("cancelled stats: %+v %v",stats,err)}
+ if _,err=pool.Exec(ctx,"UPDATE media_files SET cancelled_at=NULL WHERE id=$1",media);err!=nil{t.Fatal(err)}
  if _,err=pool.Exec(ctx,"UPDATE backup_policies SET download_enabled=false WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
  if err=e.Schedule(ctx);err!=nil{t.Fatal(err)}
  var admitted bool
