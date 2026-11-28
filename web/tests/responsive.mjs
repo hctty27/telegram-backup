@@ -34,7 +34,8 @@ for(const [label,type,options] of cases){
  const errors=[];
  page.on("pageerror",error=>errors.push(error.message));
  let postAccount=false;
- let chatPolicy={...group};
+ let chatPolicy={...group,backup_mode:"all",media_mask:31};
+ let freshPolicy={id:"6",title:"scope test",peer_kind:"channel",enabled:false,remote_id:null};
  let deferredTask={...task,id:"5",filename:"queued-test.mp4",state:"discovered",queue_state:null};
  let signedIn=false;
  let loginState={state:"idle"};
@@ -95,11 +96,20 @@ for(const [label,type,options] of cases){
   }
   if(name==="tasks/5/cancel"&&req.method()==="POST"){deferredTask={...deferredTask,state:"cancelled"};return route.fulfill({json:{ok:true}});}
   if(name==="tasks/5/retry"&&req.method()==="POST"){deferredTask={...deferredTask,state:"discovered"};return route.fulfill({json:{ok:true}});}
-  if(name==="chats")return route.fulfill({json:[chatPolicy]});
+  if(name==="chats")return route.fulfill({json:[chatPolicy,freshPolicy]});
+  if(name==="chats/6/queue")return route.fulfill({json:{}});
+  if(name==="chats/6/policy"&&req.method()==="PUT"){
+   const data=req.postDataJSON();assert.equal(data.backup_mode,"new");assert.equal(data.media_mask,30);assert.equal(data.enabled,true);
+   freshPolicy={...freshPolicy,...data};return route.fulfill({json:{ok:true}});
+  }
+  if(name==="chats/2/stop"&&req.method()==="POST"){
+   chatPolicy={...chatPolicy,enabled:false,download_enabled:false,upload_enabled:false,stopped_at:"2026-11-28T00:00:00Z",cancellation_pending:false};
+   return route.fulfill({json:{ok:true,cancelled_count:1,cancellation_pending:false}});
+  }
   if(name==="chats/2/queue")return route.fulfill({json:{}});
   if(name==="chats/2/backup-state"&&req.method()==="POST"){
    const data=req.postDataJSON();assert.deepEqual(Object.keys(data),["running"]);
-   chatPolicy={...chatPolicy,enabled:data.running,download_enabled:data.running,upload_enabled:data.running};
+   chatPolicy={...chatPolicy,enabled:data.running,download_enabled:data.running,upload_enabled:data.running,stopped_at:data.running?null:chatPolicy.stopped_at};
    return route.fulfill({json:{ok:true}});
   }
   if(name==="chats/2/policy"&&req.method()==="PATCH"){
@@ -187,6 +197,19 @@ for(const [label,type,options] of cases){
     await page.getByText("备份状态：已启用",{exact:true}).waitFor();
     assert.equal(chatPolicy.download_enabled,true);
     assert.equal(chatPolicy.upload_enabled,true);
+    page.once("dialog",dialog=>dialog.accept());
+    await page.getByRole("button",{name:"停止备份",exact:true}).click();
+    await page.getByText("备份状态：已停止",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"重新启动",exact:true}).click();
+    await page.getByText("备份状态：已启用",{exact:true}).waitFor();
+    await page.getByLabel("群组",{exact:true}).selectOption("6");
+    await page.getByLabel("云存储",{exact:true}).selectOption("4");
+    await page.getByLabel("备份范围",{exact:true}).selectOption("new");
+    await page.getByRole("checkbox",{name:"图片",exact:true}).uncheck();
+    await page.getByRole("button",{name:"保存并启动备份",exact:true}).click();
+    await page.getByText("已启用自动备份",{exact:true}).waitFor();
+    assert.equal(freshPolicy.backup_mode,"new");
+    assert.equal(freshPolicy.media_mask,30);
     await noOverflow(page,label+" backup controls");
    }
    if(name==="Telegram 账号"){
