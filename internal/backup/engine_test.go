@@ -142,4 +142,42 @@ func TestDurablePipeline(t *testing.T){
  if err=e.IngestLive(ctx,photo);err!=nil{t.Fatal(err)}
  var key string
  if err=pool.QueryRow(ctx,"SELECT count(*),min(f.attachment_key) FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=$1 AND m.telegram_message_id=45",chat).Scan(&count,&key);err!=nil||count!=1||key!="photo:123:s"{t.Fatalf("legacy photo dedup: count=%d key=%q err=%v",count,key,err)}
+ // Existing policy is unchanged; create two scoped policies with explicit boundaries.
+ for _,tc:=range []struct{kind string;peer,high,before int64;want int64}{{"new",101,42,0,43},{"history",102,0,43,42}}{
+  var scopedChat int64
+  if err=pool.QueryRow(ctx,"INSERT INTO telegram_chats(account_id,peer_kind,peer_id,title,enabled) VALUES($1,'chat',$2,'scoped',true) RETURNING id",account,tc.peer).Scan(&scopedChat);err!=nil{t.Fatal(err)}
+  if _,err=pool.Exec(ctx,"INSERT INTO backup_policies(chat_id,remote_id,enabled,backup_mode,boundary_message_id,media_mask) VALUES($1,$2,true,$3,42,2)",scopedChat,remote,tc.kind);err!=nil{t.Fatal(err)}
+  if _,err=pool.Exec(ctx,"INSERT INTO sync_checkpoints(chat_id,incremental_high_water,history_before_id) VALUES($1,$2,nullif($3::bigint,0))",scopedChat,tc.high,tc.before);err!=nil{t.Fatal(err)}
+  live:=event;live.PeerID=tc.peer
+  for _,id:=range []int{42,43}{live.Media.MessageID=id;if err=e.IngestLive(ctx,live);err!=nil{t.Fatal(err)}}
+  live.Media.MessageID=44;live.Media.MIME="image/jpeg";live.Media.Key="photo:123:y"
+  if err=e.IngestLive(ctx,live);err!=nil{t.Fatal(err)}
+  if err=e.Sync(ctx,queue.SyncArgs{ChatID:scopedChat});err!=nil{t.Fatal(err)}
+  var n int;var got int64
+  if err=pool.QueryRow(ctx,"SELECT count(*),coalesce(min(m.telegram_message_id),0) FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=$1",scopedChat).Scan(&n,&got);err!=nil||n!=1||got!=tc.want{t.Fatalf("scope %s count=%d id=%d err=%v",tc.kind,n,got,err)}
+  if tc.kind=="history"{
+   var complete bool
+   if err=pool.QueryRow(ctx,"SELECT history_complete FROM sync_checkpoints WHERE chat_id=$1",scopedChat).Scan(&complete);err!=nil||!complete{t.Fatalf("historical scan incomplete: %v %v",complete,err)}
+   if err=e.Sync(ctx,queue.SyncArgs{ChatID:scopedChat});err!=nil{t.Fatal(err)}
+  }
+ }
+
+}
+
+func TestBackupScopeFilters(t *testing.T){
+ for _,tc:=range []struct{mode string;id int;mime,key string;mask int;want bool}{
+  {"all",1,"video/mp4","document:1",31,true},
+  {"new",42,"video/mp4","document:1",2,false},
+  {"new",43,"VIDEO/MP4; x=y","document:1",2,true},
+  {"history",42,"video/mp4","document:1",2,true},
+  {"history",43,"video/mp4","document:1",2,false},
+  {"history",1,"image/jpeg","photo:1:y",2,false},
+  {"all",1,"","document:1",8,true},
+  {"all",1,"audio/ogg","document:1",4,true},
+  {"all",1,"image/png","document:1",1,true},
+  {"all",1,"application/zip","document:1",8,true},
+  {"all",1,"model/gltf+json","document:1",16,true},
+ }{
+  if got:=scopeAllows(tc.mode,42,tc.mask,tgservice.Media{MessageID:tc.id,MIME:tc.mime,Key:tc.key});got!=tc.want{t.Fatalf("scope %+v got %v",tc,got)}
+ }
 }
