@@ -107,7 +107,7 @@ func(e *Engine)Sync(ctx context.Context,a queue.SyncArgs)error{
  wait,err:=e.historyBudget(ctx,tx,a.ChatID);if err!=nil{return err};if wait{return tx.Commit(ctx)}
  for _,m:=range page.Media{
   if !scopeAllows(mode,boundary,mask,m){continue}
-  if err=e.ingest(ctx,tx,a.ChatID,account,kind,peerID,remote,m);err!=nil{return err}
+  if err=e.ingest(ctx,tx,a.ChatID,account,kind,peerID,remote,m,false);err!=nil{return err}
  }
  scanHigh=max(scanHigh,int64(page.First))
  if page.Complete{
@@ -215,7 +215,7 @@ func(e *Engine)Cleanup(ctx context.Context,a queue.CleanupArgs)error{
  return tx.Commit(ctx)
 }
 
-func(e *Engine)ingest(ctx context.Context,tx pgx.Tx,chatID,account int64,kind string,peerID,remote int64,m tgservice.Media)error{
+func(e *Engine)ingest(ctx context.Context,tx pgx.Tx,chatID,account int64,kind string,peerID,remote int64,m tgservice.Media,live bool)error{
  var err error
   var message,media,replica int64
   err=tx.QueryRow(ctx,`INSERT INTO messages(chat_id,telegram_message_id,sent_at) VALUES($1,$2,$3)
@@ -232,9 +232,9 @@ func(e *Engine)ingest(ctx context.Context,tx pgx.Tx,chatID,account int64,kind st
   var size any=m.Size
   state:="discovered"
   if m.Size<=0{size=nil;state="blocked"}else if m.Size>e.MaxFile{state="blocked"}
-  err=tx.QueryRow(ctx,`INSERT INTO media_files(message_id,attachment_key,filename,mime_type,expected_bytes,state,last_error)
-  VALUES($1,$2,$3,$4,$5,$6,CASE WHEN $6='blocked' THEN 'unknown size or exceeds staging quota' END)
-  ON CONFLICT(message_id,attachment_key) DO NOTHING RETURNING id`,message,m.Key,safeName(m.Name),m.MIME,size,state).Scan(&media)
+  err=tx.QueryRow(ctx,`INSERT INTO media_files(message_id,attachment_key,filename,mime_type,expected_bytes,state,last_error,discovered_live)
+  VALUES($1,$2,$3,$4,$5,$6,CASE WHEN $6='blocked' THEN 'unknown size or exceeds staging quota' END,$7)
+  ON CONFLICT(message_id,attachment_key) DO NOTHING RETURNING id`,message,m.Key,safeName(m.Name),m.MIME,size,state,live).Scan(&media)
   if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
   directory,err:=archiveDirectory(ctx,tx,chatID,account,kind,peerID,m);if err!=nil{return err}
   key:=fmt.Sprintf("%s/%d-%d-%s",directory,m.MessageID,media,safeName(m.Name))
@@ -257,7 +257,7 @@ func(e *Engine)IngestLive(ctx context.Context,event tgservice.LiveEvent)error{
  FOR UPDATE OF c,p`,event.AccountID,event.PeerKind,event.PeerID).Scan(&chat,&remote,&mode,&boundary,&mask)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
  if mode=="history"||!scopeAllows(mode,boundary,mask,event.Media){return nil}
- if err=e.ingest(ctx,tx,chat,event.AccountID,event.PeerKind,event.PeerID,remote,event.Media);err!=nil{return err}
+ if err=e.ingest(ctx,tx,chat,event.AccountID,event.PeerKind,event.PeerID,remote,event.Media,true);err!=nil{return err}
  return tx.Commit(ctx)
 }
 
