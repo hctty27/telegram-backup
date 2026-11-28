@@ -7,7 +7,7 @@ const {chromium,webkit,devices}=createRequire(join(dir,"package.json"))("playwri
 const token="browser-smoke-test-token-not-for-production";
 const long="非常长的群组名称".repeat(18)+"_"+"x".repeat(160);
 const account={id:"1",display_name:long,enabled:true,created_at:"2026-01-01T00:00:00Z"};
-const group={id:"2",title:long,peer_kind:"channel",enabled:true,remote_id:"4",scan_interval_seconds:300};
+const group={id:"2",title:long,peer_kind:"channel",enabled:true,remote_id:"4",scan_interval_seconds:300,download_enabled:true,upload_enabled:true};
 const task={id:"3",filename:long+".mp4",state:"failed",expected_bytes:1234567890,queue_state:"discarded",attempt:10,last_error:long,updated_at:"2026-01-01T00:00:00Z"};
 const remote={id:"4",name:"drive",kind:"drive",enabled:true};
 const disk={staged_bytes:1024,free_bytes:10737418240,quota_bytes:10737418240,reserve_bytes:5368709120,promised_bytes:1024,available_bytes:5368709120};
@@ -33,6 +33,7 @@ for(const [label,type,options] of cases){
  const errors=[];
  page.on("pageerror",error=>errors.push(error.message));
  let postAccount=false;
+ let chatPolicy={...group};
  let signedIn=false;
  let loginState={state:"idle"};
  let codeTries=0;
@@ -81,6 +82,17 @@ for(const [label,type,options] of cases){
    postAccount=data.name==="Test account"&&data.api_id===123&&data.api_hash.length===32;
    return route.fulfill({json:{id:"1"}});
   }
+  if(name==="chats")return route.fulfill({json:[chatPolicy]});
+  if(name==="chats/2/queue")return route.fulfill({json:{}});
+  if(name==="chats/2/backup-state"&&req.method()==="POST"){
+   const data=req.postDataJSON();assert.deepEqual(Object.keys(data),["running"]);
+   chatPolicy={...chatPolicy,enabled:data.running,download_enabled:data.running,upload_enabled:data.running};
+   return route.fulfill({json:{ok:true}});
+  }
+  if(name==="chats/2/policy"&&req.method()==="PATCH"){
+   const data=req.postDataJSON();assert.deepEqual(Object.keys(data),["scan_interval_seconds"]);
+   chatPolicy={...chatPolicy,scan_interval_seconds:data.scan_interval_seconds};return route.fulfill({json:{ok:true}});
+  }
   if(name in fixtures)return route.fulfill({json:fixtures[name]});
   return route.fulfill({status:404,body:"not found"});
  });
@@ -125,6 +137,23 @@ for(const [label,type,options] of cases){
     await page.getByTestId("mobile-records").waitFor({state:"visible"});
    }else await page.locator("table").waitFor({state:"visible"});
    await noOverflow(page,label+" "+name);
+   if(name==="群组管理"){
+    await page.getByLabel("群组",{exact:true}).selectOption("2");
+    await page.getByText("备份状态：已启用",{exact:true}).waitFor();
+    await page.getByLabel("补偿扫描间隔（秒）").fill("600");
+    await page.getByRole("button",{name:"暂停备份",exact:true}).click();
+    await page.getByText("备份状态：已暂停",{exact:true}).waitFor();
+    assert.equal(chatPolicy.scan_interval_seconds,300,label+" pause must not save interval");
+    await page.getByRole("button",{name:"保存设置",exact:true}).click();
+    await page.getByText("设置已保存，备份状态不变",{exact:true}).waitFor();
+    assert.equal(chatPolicy.scan_interval_seconds,600);
+    assert.equal(chatPolicy.enabled,false);
+    await page.getByRole("button",{name:"恢复备份",exact:true}).click();
+    await page.getByText("备份状态：已启用",{exact:true}).waitFor();
+    assert.equal(chatPolicy.download_enabled,true);
+    assert.equal(chatPolicy.upload_enabled,true);
+    await noOverflow(page,label+" backup controls");
+   }
    if(name==="Telegram 账号"){
     await page.getByLabel("账号备注").fill("Test account");
     await page.getByLabel("API ID",{exact:true}).fill("123");
