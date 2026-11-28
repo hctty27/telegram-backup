@@ -135,7 +135,7 @@ func(a *Actions)Routes(r chi.Router){
   tx,err:=a.Pool.Begin(ctx);if err!=nil{fail(w);return};defer tx.Rollback(ctx)
   var locked int64
   if err=tx.QueryRow(ctx,"SELECT id FROM telegram_chats WHERE id=$1 FOR UPDATE",id).Scan(&locked);err!=nil{fail(w);return}
-  tag,err:=tx.Exec(ctx,`UPDATE backup_policies p SET enabled=$2,download_enabled=$2,upload_enabled=$2
+  tag,err:=tx.Exec(ctx,`UPDATE backup_policies p SET enabled=$2,download_enabled=$2,upload_enabled=$2,stopped_at=CASE WHEN $2 THEN NULL ELSE p.stopped_at END
    WHERE p.chat_id=$1 AND (NOT $2 OR EXISTS(SELECT 1 FROM telegram_chats c
    JOIN telegram_accounts a ON a.id=c.account_id JOIN storage_remotes s ON s.id=p.remote_id
    WHERE c.id=p.chat_id AND a.enabled AND s.enabled))`,id,*req.Running)
@@ -147,6 +147,29 @@ func(a *Actions)Routes(r chi.Router){
   if tx.Commit(ctx)!=nil{fail(w);return};reply(w,map[string]bool{"ok":true})
  })
  // Existing policy settings can be edited without restarting a paused group.
+ r.Post("/chats/{id}/stop",func(w http.ResponseWriter,r *http.Request){
+  id,err:=idParam(r);if err!=nil{fail(w);return}
+  ctx:=r.Context()
+  tx,err:=a.Pool.Begin(ctx);if err!=nil{fail(w);return};defer tx.Rollback(ctx)
+  var locked int64
+  if err=tx.QueryRow(ctx,"SELECT id FROM telegram_chats WHERE id=$1 FOR UPDATE",id).Scan(&locked);err!=nil{fail(w);return}
+  tag,err:=tx.Exec(ctx,"UPDATE backup_policies SET enabled=false,download_enabled=false,upload_enabled=false,stopped_at=coalesce(stopped_at,now()) WHERE chat_id=$1",id)
+  if err!=nil||tag.RowsAffected()!=1{fail(w);return}
+  if _,err=tx.Exec(ctx,"UPDATE telegram_chats SET enabled=false WHERE id=$1",id);err!=nil{fail(w);return}
+  // Lock all cancellable media in a deterministic order before queue jobs.
+  rows,err:=tx.Query(ctx,`SELECT f.id FROM media_files f JOIN messages m ON m.id=f.message_id
+   WHERE m.chat_id=$1 AND f.cancelled_at IS NULL AND f.state NOT IN ('completed','cleanup_pending','blocked')
+   ORDER BY f.id FOR UPDATE OF f`,id)
+  if err!=nil{fail(w);return}
+  var mediaIDs []int64
+  for rows.Next(){var mediaID int64;if err=rows.Scan(&mediaID);err!=nil{rows.Close();fail(w);return};mediaIDs=append(mediaIDs,mediaID)}
+  err=rows.Err();rows.Close();if err!=nil{fail(w);return}
+  var pending bool
+  for _,mediaID:=range mediaIDs{
+   running,err:=a.cancelMediaJobs(ctx,tx,mediaID);if err!=nil{fail(w);return};pending=pending||running
+  }
+  if tx.Commit(ctx)!=nil{fail(w);return};reply(w,map[string]any{"ok":true,"cancelled_count":len(mediaIDs),"cancellation_pending":pending})
+ })
  r.Patch("/chats/{id}/policy",func(w http.ResponseWriter,r *http.Request){
   id,err:=idParam(r)
   var req struct{Interval int `json:"scan_interval_seconds"`}
@@ -175,17 +198,7 @@ func(a *Actions)Routes(r chi.Router){
   if err=tx.QueryRow(ctx,"SELECT state,cancelled_at IS NOT NULL FROM media_files WHERE id=$1 FOR UPDATE",id).Scan(&state,&cancelled);err!=nil{fail(w);return}
   if cancelled{reply(w,map[string]bool{"ok":true});return}
   if state=="completed"||state=="cleanup_pending"||state=="blocked"{http.Error(w,"task cannot be cancelled",409);return}
-  rows,err:=tx.Query(ctx,`SELECT j.id,j.state::text FROM river_job j
-   WHERE j.state IN ('available','pending','running','retryable','scheduled')
-   AND ((j.kind='media_download' AND j.args->>'media_id'=$1::text)
-   OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id')))
-   ORDER BY j.id FOR UPDATE OF j`,id)
-  if err!=nil{fail(w);return}
-  var ids []int64;var running bool
-  for rows.Next(){var jobID int64;var jobState string;if err=rows.Scan(&jobID,&jobState);err!=nil{rows.Close();fail(w);return};ids=append(ids,jobID);running=running||jobState=="running"}
-  err=rows.Err();rows.Close();if err!=nil{fail(w);return}
-  for _,jobID:=range ids{if _,err=a.Engine.Jobs.JobCancelTx(ctx,tx,jobID);err!=nil{fail(w);return}}
-  if _,err=tx.Exec(ctx,"UPDATE media_files SET cancelled_at=now(),updated_at=now() WHERE id=$1",id);err!=nil{fail(w);return}
+  running,err:=a.cancelMediaJobs(ctx,tx,id);if err!=nil{fail(w);return}
   if tx.Commit(ctx)!=nil{fail(w);return};reply(w,map[string]bool{"ok":true,"cancellation_pending":running})
  })
  r.Post("/tasks/{id}/retry",func(w http.ResponseWriter,r *http.Request){
@@ -240,4 +253,20 @@ func(a *Actions)Routes(r chi.Router){
 func(a *Actions)accountExists(ctx context.Context,id int64)bool{
  var exists bool
  return a.Pool.QueryRow(ctx,"SELECT EXISTS(SELECT 1 FROM telegram_accounts WHERE id=$1)",id).Scan(&exists)==nil&&exists
+}
+
+ // Caller holds the media row lock; this preserves the ordering with worker handoffs.
+func(a *Actions)cancelMediaJobs(ctx context.Context,tx pgx.Tx,id int64)(bool,error){
+ rows,err:=tx.Query(ctx,`SELECT j.id,j.state::text FROM river_job j
+ WHERE j.state IN ('available','pending','running','retryable','scheduled')
+ AND ((j.kind='media_download' AND j.args->>'media_id'=$1::text)
+ OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id')))
+ ORDER BY j.id FOR UPDATE OF j`,id)
+ if err!=nil{return false,err}
+ var ids []int64;var running bool
+ for rows.Next(){var jobID int64;var state string;if err=rows.Scan(&jobID,&state);err!=nil{rows.Close();return false,err};ids=append(ids,jobID);running=running||state=="running"}
+ err=rows.Err();rows.Close();if err!=nil{return false,err}
+ for _,jobID:=range ids{if _,err=a.Engine.Jobs.JobCancelTx(ctx,tx,jobID);err!=nil{return false,err}}
+ _,err=tx.Exec(ctx,"UPDATE media_files SET cancelled_at=now(),updated_at=now() WHERE id=$1",id)
+ return running,err
 }
