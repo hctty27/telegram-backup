@@ -86,7 +86,18 @@ for(const [label,type,options] of cases){
  });
  try{
   await page.goto("http://127.0.0.1:4173/");
-  await page.getByLabel("管理令牌").fill(token);
+  const adminToken=page.getByLabel("管理令牌",{exact:true});
+  await adminToken.fill(token);
+  assert.equal(await adminToken.getAttribute("type"),"password");
+  assert.equal(await adminToken.getAttribute("minlength"),"8");
+  await page.getByRole("button",{name:"显示令牌"}).click();
+  assert.equal(await adminToken.getAttribute("type"),"text");
+  await page.getByRole("button",{name:"隐藏令牌"}).click();
+  assert.equal(await adminToken.getAttribute("type"),"password");
+  assert.equal(await adminToken.inputValue(),token);
+  await page.getByRole("button",{name:"切换主题"}).click();
+  await noOverflow(page,label+" alternate login theme");
+  await page.getByRole("button",{name:"切换主题"}).click();
   await noOverflow(page,label+" login");
   await page.getByRole("button",{name:"进入控制台"}).click();
   await page.getByText("已归档文件",{exact:true}).waitFor();
