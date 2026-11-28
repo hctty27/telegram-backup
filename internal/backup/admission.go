@@ -33,6 +33,7 @@ const activeJobsSQL = `SELECT j.id,j.kind,j.state,f.id AS media_id,m.chat_id
 // insert jobs directly, so live events can be stored without overflowing River.
 // The single scheduler owns admission; existing jobs survive upgrades and pauses.
 func(e *Engine) admit(ctx context.Context,tx pgx.Tx)error{
+ settings,err:=LoadAdmissionSettings(ctx,tx);if err!=nil{return err}
  // Keep the download queue shallow: deferred discoveries are durable, so
  // old history need not occupy hundreds of River download slots.
  rows,err:=tx.Query(ctx,`WITH active AS (`+activeJobsSQL+`),
@@ -49,7 +50,7 @@ func(e *Engine) admit(ctx context.Context,tx pgx.Tx)error{
  )
  SELECT c.id FROM candidates c LEFT JOIN counts a ON a.chat_id=c.chat_id
  WHERE c.rn<=greatest(0,least($1-coalesce(a.n,0),$3-coalesce(a.downloads,0)))
- ORDER BY c.rn,coalesce(a.downloads,0),c.id LIMIT (SELECT n FROM global_capacity)`,HistoryHighWater,DownloadWindow,ChatDownloadWindow,HistoryPriorityAgeSeconds)
+ ORDER BY c.rn,coalesce(a.downloads,0),c.id LIMIT (SELECT n FROM global_capacity)`,HistoryHighWater,settings.DownloadWindow,settings.ChatDownloadWindow,settings.HistoryPriorityAgeSeconds)
  if err!=nil{return err}
  var ids []int64
  for rows.Next(){var id int64;if err=rows.Scan(&id);err!=nil{rows.Close();return err};ids=append(ids,id)}
