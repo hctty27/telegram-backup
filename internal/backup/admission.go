@@ -90,6 +90,7 @@ type QueueStats struct{
  Completed int64 `json:"completed"`
  Failed int64 `json:"failed"`
  Cancelled int64 `json:"cancelled"`
+ Cancelling int64 `json:"cancelling"`
  PendingBytes int64 `json:"pending_bytes"`
  Backpressured bool `json:"backpressured"`
 }
@@ -106,16 +107,17 @@ func(e *Engine) ChatQueueStats(ctx context.Context,chat int64)(QueueStats,error)
  bool_or(kind='media_cleanup') AS cleanup
  FROM active WHERE chat_id=$1 GROUP BY media_id)
  SELECT
- count(*) FILTER(WHERE (NOT f.download_enqueued AND f.state='discovered' AND f.cancelled_at IS NULL) OR coalesce(j.waiting_download,false)),
- count(*) FILTER(WHERE coalesce(j.downloading,false)),
- count(*) FILTER(WHERE coalesce(j.waiting_upload,false)),
- count(*) FILTER(WHERE coalesce(j.uploading,false)),
+ count(*) FILTER(WHERE f.cancelled_at IS NULL AND ((NOT f.download_enqueued AND f.state='discovered') OR coalesce(j.waiting_download,false))),
+ count(*) FILTER(WHERE f.cancelled_at IS NULL AND coalesce(j.downloading,false)),
+ count(*) FILTER(WHERE f.cancelled_at IS NULL AND coalesce(j.waiting_upload,false)),
+ count(*) FILTER(WHERE f.cancelled_at IS NULL AND coalesce(j.uploading,false)),
  count(*) FILTER(WHERE coalesce(j.cleanup,false)),
  count(*) FILTER(WHERE f.state='completed'),
  count(*) FILTER(WHERE f.cancelled_at IS NULL AND (f.state IN ('failed','blocked') OR (f.download_enqueued AND f.state<>'completed' AND j.media_id IS NULL))),
- count(*) FILTER(WHERE f.cancelled_at IS NOT NULL),
+ count(*) FILTER(WHERE f.cancelled_at IS NOT NULL AND j.media_id IS NULL),
+ count(*) FILTER(WHERE f.cancelled_at IS NOT NULL AND j.media_id IS NOT NULL),
  coalesce(sum(f.expected_bytes) FILTER(WHERE f.cancelled_at IS NULL AND f.state NOT IN ('completed','blocked','failed') AND (j.media_id IS NOT NULL OR NOT f.download_enqueued)),0)::bigint,
  coalesce((SELECT history_backpressured FROM sync_checkpoints WHERE chat_id=$1),false)
- FROM media f LEFT JOIN status j ON j.media_id=f.id`,chat).Scan(&s.WaitingDownload,&s.Downloading,&s.WaitingUpload,&s.Uploading,&s.Cleanup,&s.Completed,&s.Failed,&s.Cancelled,&s.PendingBytes,&s.Backpressured)
+ FROM media f LEFT JOIN status j ON j.media_id=f.id`,chat).Scan(&s.WaitingDownload,&s.Downloading,&s.WaitingUpload,&s.Uploading,&s.Cleanup,&s.Completed,&s.Failed,&s.Cancelled,&s.Cancelling,&s.PendingBytes,&s.Backpressured)
  return s,err
 }
