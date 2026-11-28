@@ -69,6 +69,16 @@ func TestBackupStopAndRetryDatabase(t *testing.T){
  if err=pool.QueryRow(ctx,"SELECT cancelled_at IS NOT NULL FROM media_files WHERE id=$1",media).Scan(&cancelled);err!=nil||!cancelled{t.Fatalf("restart revived cancelled media: %v %v",cancelled,err)}
  post(taskPath+"/retry","",200)
  if err=pool.QueryRow(ctx,"SELECT cancelled_at IS NOT NULL FROM media_files WHERE id=$1",media).Scan(&cancelled);err!=nil||cancelled{t.Fatalf("retry did not clear cancellation: %v %v",cancelled,err)}
+ // A second retry must not revive another job while the first is active.
+ post(taskPath+"/retry","",409)
+ // Simulate retention of an exhausted job: the durable media remains,
+ // but its River record no longer exists. No workers run in this test.
+ if _,err=pool.Exec(ctx,"DELETE FROM river_job WHERE kind='media_download' AND args->>'media_id'=$1::bigint::text",media);err!=nil{t.Fatal(err)}
+ post(taskPath+"/retry","",200)
+ var n int
+ if err=pool.QueryRow(ctx,"SELECT count(*) FROM river_job WHERE kind='media_download' AND args->>'media_id'=$1::bigint::text AND state IN ('available','pending','running','retryable','scheduled')",media).Scan(&n);err!=nil||n!=1{t.Fatalf("restored job count: %d %v",n,err)}
+ post(taskPath+"/retry","",409)
+
 }
 
 func TestAdmissionSettingsDatabase(t *testing.T){
