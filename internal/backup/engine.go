@@ -122,21 +122,24 @@ func safeName(name string)string{
  return name
 }
 
+func cancelledTransfer()error{return river.JobCancel(errors.New("media cancelled by administrator"))}
+
 func(e *Engine)Download(ctx context.Context,a queue.DownloadArgs)error{
  var account,peerID,hash,msgID,expected int64
  var kind,key,state string
- var enabled bool
+ var enabled,cancelled bool
  err:=e.Pool.QueryRow(ctx,`SELECT c.account_id,c.peer_kind,c.peer_id,coalesce(c.access_hash,0),m.telegram_message_id,
- f.attachment_key,coalesce(f.expected_bytes,0),f.state,coalesce(p.download_enabled,true) FROM media_files f JOIN messages m ON m.id=f.message_id
- JOIN telegram_chats c ON c.id=m.chat_id LEFT JOIN backup_policies p ON p.chat_id=c.id WHERE f.id=$1 AND f.cancelled_at IS NULL`,a.MediaID).Scan(&account,&kind,&peerID,&hash,&msgID,&key,&expected,&state,&enabled)
+ f.attachment_key,coalesce(f.expected_bytes,0),f.state,coalesce(p.download_enabled,true),f.cancelled_at IS NOT NULL FROM media_files f JOIN messages m ON m.id=f.message_id
+ JOIN telegram_chats c ON c.id=m.chat_id LEFT JOIN backup_policies p ON p.chat_id=c.id WHERE f.id=$1`,a.MediaID).Scan(&account,&kind,&peerID,&hash,&msgID,&key,&expected,&state,&enabled,&cancelled)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
+ if cancelled{return cancelledTransfer()}
  if state!="discovered"&&state!="downloading"&&state!="retry_wait"{return nil}
  if err=transferPaused(enabled);err!=nil{return err}
  if expected<=0||expected>e.MaxFile{
-  _,err=e.Pool.Exec(ctx,"UPDATE media_files SET state='blocked',last_error='file exceeds staging quota or size unknown',updated_at=now() WHERE id=$1",a.MediaID);return err
+  tag,err:=e.Pool.Exec(ctx,"UPDATE media_files SET state='blocked',last_error='file exceeds staging quota or size unknown',updated_at=now() WHERE id=$1 AND cancelled_at IS NULL",a.MediaID);if err!=nil{return err};if tag.RowsAffected()==0{return cancelledTransfer()};return nil
  }
  peer,err:=tgservice.Peer(kind,peerID,hash);if err!=nil{return err}
- if _,err=e.Pool.Exec(ctx,"UPDATE media_files SET state='downloading',last_error=NULL,updated_at=now() WHERE id=$1",a.MediaID);err!=nil{return err}
+ tag,err:=e.Pool.Exec(ctx,"UPDATE media_files SET state='downloading',last_error=NULL,updated_at=now() WHERE id=$1 AND cancelled_at IS NULL",a.MediaID);if err!=nil{return err};if tag.RowsAffected()==0{return cancelledTransfer()}
  target:=filepath.Join(e.Root,fmt.Sprintf("%d.media",a.MediaID))
  // Recover a fully published stage after a crash before DB commit. A private,
  // single-owner directory and the atomic link in Stage are required.
@@ -153,13 +156,13 @@ func(e *Engine)Download(ctx context.Context,a queue.DownloadArgs)error{
   })
   end()
   if errors.Is(err,disk.ErrCapacity){
-   _,dbErr:=e.Pool.Exec(ctx,"UPDATE media_files SET state='retry_wait',last_error='waiting for disk space',updated_at=now() WHERE id=$1",a.MediaID)
-   if dbErr!=nil{return dbErr};return river.JobSnooze(30*time.Second)
+   tag,dbErr:=e.Pool.Exec(ctx,"UPDATE media_files SET state='retry_wait',last_error='waiting for disk space',updated_at=now() WHERE id=$1 AND cancelled_at IS NULL",a.MediaID)
+   if dbErr!=nil{return dbErr};if tag.RowsAffected()==0{return cancelledTransfer()};return river.JobSnooze(30*time.Second)
   }
   if err!=nil{var backoff *tgservice.BackoffError;if errors.As(err,&backoff){return river.JobSnooze(backoff.Wait)};return fmt.Errorf("media download failed: %T",err)}
  }else{return statErr}
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
- if _,err=tx.Exec(ctx,"UPDATE media_files SET state='downloaded',local_path=$2,staged_bytes=$3,last_error=NULL,updated_at=now() WHERE id=$1",a.MediaID,target,expected);err!=nil{return err}
+ tag,err=tx.Exec(ctx,"UPDATE media_files SET state='downloaded',local_path=$2,staged_bytes=$3,last_error=NULL,updated_at=now() WHERE id=$1 AND cancelled_at IS NULL",a.MediaID,target,expected);if err!=nil{return err};if tag.RowsAffected()==0{return cancelledTransfer()}
  rows,err:=tx.Query(ctx,"SELECT id FROM media_replicas WHERE media_id=$1 AND state<>'verified'",a.MediaID);if err!=nil{return err}
  var ids []int64
  for rows.Next(){var id int64;if err=rows.Scan(&id);err!=nil{rows.Close();return err};ids=append(ids,id)}
@@ -172,22 +175,23 @@ func(e *Engine)Download(ctx context.Context,a queue.DownloadArgs)error{
 func(e *Engine)Upload(ctx context.Context,a queue.UploadArgs)error{
  var media,expected int64
  var local,remote,key,state string
- var enabled bool
- err:=e.Pool.QueryRow(ctx,`SELECT f.id,coalesce(f.expected_bytes,0),coalesce(f.local_path,''),r.name,p.remote_path,p.state,coalesce(b.upload_enabled,true)
- FROM media_replicas p JOIN media_files f ON f.id=p.media_id JOIN messages m ON m.id=f.message_id LEFT JOIN backup_policies b ON b.chat_id=m.chat_id JOIN storage_remotes r ON r.id=p.remote_id WHERE p.id=$1 AND f.cancelled_at IS NULL`,a.ReplicaID).Scan(&media,&expected,&local,&remote,&key,&state,&enabled)
- if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err};if state=="verified"{return nil}
+ var enabled,cancelled bool
+ err:=e.Pool.QueryRow(ctx,`SELECT f.id,coalesce(f.expected_bytes,0),coalesce(f.local_path,''),r.name,p.remote_path,p.state,coalesce(b.upload_enabled,true),f.cancelled_at IS NOT NULL
+ FROM media_replicas p JOIN media_files f ON f.id=p.media_id JOIN messages m ON m.id=f.message_id LEFT JOIN backup_policies b ON b.chat_id=m.chat_id JOIN storage_remotes r ON r.id=p.remote_id WHERE p.id=$1`,a.ReplicaID).Scan(&media,&expected,&local,&remote,&key,&state,&enabled,&cancelled)
+ if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err};if cancelled{return cancelledTransfer()};if state=="verified"{return nil}
  if err=transferPaused(enabled);err!=nil{return err}
  if local!=filepath.Join(e.Root,fmt.Sprintf("%d.media",media)){return errors.New("unexpected staging path")}
  info,err:=os.Lstat(local);if err!=nil||!info.Mode().IsRegular()||info.Size()!=expected{return errors.New("staged file missing or changed")}
- if _,err=e.Pool.Exec(ctx,"UPDATE media_files SET state='uploading',updated_at=now() WHERE id=$1 AND state IN ('downloaded','uploading','verifying')",media);err!=nil{return err}
+ tag,err:=e.Pool.Exec(ctx,"UPDATE media_files SET state='uploading',updated_at=now() WHERE id=$1 AND cancelled_at IS NULL AND state IN ('downloaded','uploading','verifying')",media);if err!=nil{return err};if tag.RowsAffected()==0{return cancelledTransfer()}
  progressCtx,end:=e.Progress.Begin(ctx,fmt.Sprintf("upload:%d",a.ReplicaID),media,"upload",expected)
  v,err:=e.Cloud.UploadVerified(progressCtx,local,remote,key);end();if err!=nil{return err};if v.Bytes!=expected{return errors.New("verified size mismatch")}
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
  // Serialize final verification and the decision to clean up across replicas.
  var locked int64
- if err=tx.QueryRow(ctx,"SELECT id FROM media_files WHERE id=$1 FOR UPDATE",media).Scan(&locked);err!=nil{return err}
+ if err=tx.QueryRow(ctx,"SELECT id,cancelled_at IS NOT NULL FROM media_files WHERE id=$1 FOR UPDATE",media).Scan(&locked,&cancelled);err!=nil{return err}
+ if cancelled{return cancelledTransfer()}
  if _,err=tx.Exec(ctx,"UPDATE media_replicas SET state='verified',remote_object_id=$2,verified_sha256=$3,verified_at=now() WHERE id=$1",a.ReplicaID,v.ID,v.SHA256);err!=nil{return err}
- tag,err:=tx.Exec(ctx,`UPDATE media_files f SET state='cleanup_pending',sha256=$2,last_error=NULL,updated_at=now()
+ tag,err=tx.Exec(ctx,`UPDATE media_files f SET state='cleanup_pending',sha256=$2,last_error=NULL,updated_at=now()
  WHERE f.id=$1 AND f.local_path IS NOT NULL AND NOT EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=f.id AND p.state<>'verified')`,media,v.SHA256)
  if err!=nil{return err}
  if tag.RowsAffected()==1{if err=queue.EnqueueTx(ctx,e.Jobs,tx,queue.CleanupArgs{MediaID:media});err!=nil{return err}}
