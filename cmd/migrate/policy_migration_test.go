@@ -60,6 +60,12 @@ func TestPolicyMigrationRoundTrip(t *testing.T) {
    if err=db.QueryRowContext(ctx,"SELECT incremental_high_water,history_before_id FROM sync_checkpoints WHERE chat_id=$1",f.chat).Scan(&high,&before);err!=nil||high!=42||before!=17{t.Fatalf("cursor changed: %d %d %v",high,before,err)}
   }
  }
+ // Exercise a stopped strategy created by the previous migration as well.
+ if err=goose.UpToContext(ctx,db,dir,11);err!=nil{t.Fatal(err)}
+ check(true)
+ stopped:=fixtures[0].chat
+ if _,err=db.ExecContext(ctx,"UPDATE backup_policies SET stopped_at=now() WHERE chat_id=$1",stopped);err!=nil{t.Fatal(err)}
+ fixtures[0].want="stopped"
  if err=goose.UpToContext(ctx,db,dir,12);err!=nil{t.Fatal(err)}
  check(true)
  if _,err=db.ExecContext(ctx,"UPDATE backup_policies SET desired_state='running' WHERE chat_id=$1",fixtures[0].chat);err==nil{t.Fatal("inconsistent state accepted")}
@@ -67,6 +73,14 @@ func TestPolicyMigrationRoundTrip(t *testing.T) {
  check(true)
  if err=goose.UpToContext(ctx,db,dir,12);err!=nil{t.Fatal(err)}
  check(true)
+ // A rollback across cancellation support must refuse to lose a stop.
+ if err=goose.DownToContext(ctx,db,dir,7);err==nil{t.Fatal("rollback discarded a stopped policy")}
+ // DownTo commits each migration separately: return to latest before
+ // normalizing the stopped policy and repeating the safe round trip.
+ if err=goose.UpToContext(ctx,db,dir,12);err!=nil{t.Fatal(err)}
+ check(true)
+ if _,err=db.ExecContext(ctx,"UPDATE backup_policies SET stopped_at=NULL,desired_state='paused' WHERE chat_id=$1",stopped);err!=nil{t.Fatal(err)}
+ fixtures[0].want="paused"
  if err=goose.DownToContext(ctx,db,dir,7);err!=nil{t.Fatal(err)}
  check(false)
  if err=goose.UpToContext(ctx,db,dir,12);err!=nil{t.Fatal(err)}
