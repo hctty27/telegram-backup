@@ -14,12 +14,13 @@ const (
  HistoryLowWater = 200
  DownloadWindow = 8
  ChatDownloadWindow = 4
+ ChatDelayedDownloadLimit = 100
  HistoryPriorityAgeSeconds = 300
 )
 
 // The application owns these job kinds and numeric JSON IDs. Count only
 // nonterminal River jobs; failed/discarded work must not permanently stall a scan.
-const activeJobsSQL = `SELECT j.id,j.kind,j.state,f.id AS media_id,m.chat_id
+const activeJobsSQL = `SELECT j.id,j.kind,j.state,j.scheduled_at,f.id AS media_id,m.chat_id
  FROM river_job j
  JOIN media_files f ON f.id=CASE
  WHEN j.kind IN ('media_download','media_cleanup') THEN (j.args->>'media_id')::bigint
@@ -34,15 +35,18 @@ const activeJobsSQL = `SELECT j.id,j.kind,j.state,f.id AS media_id,m.chat_id
 // The single scheduler owns admission; existing jobs survive upgrades and pauses.
 func(e *Engine) admit(ctx context.Context,tx pgx.Tx)error{
  settings,err:=LoadAdmissionSettings(ctx,tx);if err!=nil{return err}
- // Keep the download queue shallow: deferred discoveries are durable, so
- // old history need not occupy hundreds of River download slots.
+ // Keep the normal download queue shallow. Future delayed jobs release
+ // admission capacity, but remain active for total history/backlog budgets.
+ // Due retries count again; River's fixed worker limit bounds execution.
+ // The delayed cap stops unbounded admission when files repeatedly fail.
  rows,err:=tx.Query(ctx,`WITH active AS (`+activeJobsSQL+`),
  counts AS (SELECT chat_id,count(DISTINCT media_id) AS n,
- count(DISTINCT media_id) FILTER(WHERE kind='media_download') AS downloads FROM active GROUP BY chat_id),
+ count(DISTINCT media_id) FILTER(WHERE kind='media_download' AND NOT (state IN ('retryable','scheduled') AND scheduled_at>now())) AS downloads,
+ count(DISTINCT media_id) FILTER(WHERE kind='media_download' AND state IN ('retryable','scheduled') AND scheduled_at>now()) AS delayed FROM active GROUP BY chat_id),
  global_capacity AS (SELECT greatest(0,$2-count(DISTINCT a.media_id)) AS n FROM active a
  JOIN backup_policies p ON p.chat_id=a.chat_id
  JOIN telegram_chats c ON c.id=a.chat_id JOIN telegram_accounts t ON t.id=c.account_id
- WHERE a.kind='media_download' AND t.enabled AND t.flood_wait_until<=now() AND t.network_wait_until<=now() AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.download_enabled)),
+ WHERE a.kind='media_download' AND NOT (a.state IN ('retryable','scheduled') AND a.scheduled_at>now()) AND t.enabled AND t.flood_wait_until<=now() AND t.network_wait_until<=now() AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.download_enabled)),
  candidates AS (
  SELECT f.id,m.chat_id,row_number() OVER(PARTITION BY m.chat_id ORDER BY
  CASE WHEN f.discovered_live OR f.created_at<=now()-make_interval(secs=>$4) THEN 0 ELSE 1 END,f.id) AS rn
@@ -52,8 +56,8 @@ func(e *Engine) admit(ctx context.Context,tx pgx.Tx)error{
  WHERE t.enabled AND c.enabled AND t.flood_wait_until<=now() AND t.network_wait_until<=now() AND NOT f.download_enqueued AND f.state='discovered' AND f.cancelled_at IS NULL AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.download_enabled)
  )
  SELECT c.id FROM candidates c LEFT JOIN counts a ON a.chat_id=c.chat_id
- WHERE c.rn<=greatest(0,least($1-coalesce(a.n,0),$3-coalesce(a.downloads,0)))
- ORDER BY c.rn,coalesce(a.downloads,0),c.id LIMIT (SELECT n FROM global_capacity)`,HistoryHighWater,settings.DownloadWindow,settings.ChatDownloadWindow,settings.HistoryPriorityAgeSeconds)
+ WHERE coalesce(a.delayed,0)<$5 AND c.rn<=greatest(0,least($1-coalesce(a.n,0),$3-coalesce(a.downloads,0)))
+ ORDER BY c.rn,coalesce(a.downloads,0),c.id LIMIT (SELECT n FROM global_capacity)`,HistoryHighWater,settings.DownloadWindow,settings.ChatDownloadWindow,settings.HistoryPriorityAgeSeconds,ChatDelayedDownloadLimit)
  if err!=nil{return err}
  var ids []int64
  for rows.Next(){var id int64;if err=rows.Scan(&id);err!=nil{rows.Close();return err};ids=append(ids,id)}
