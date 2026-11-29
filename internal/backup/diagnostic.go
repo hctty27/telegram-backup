@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gotd/td/tgerr"
+	"github.com/hctty27/telegram-backup/internal/monitor"
 	"github.com/hctty27/telegram-backup/internal/storage"
 	tgservice "github.com/hctty27/telegram-backup/internal/telegram"
 	"github.com/riverqueue/river"
@@ -49,6 +50,8 @@ func transferDiagnostic(err error) string {
 		}
 	}
 	switch {
+	case errors.Is(err, monitor.ErrIdle):
+		return "TRANSFER_IDLE: no forward transfer progress before idle deadline"
 	case errors.Is(err, context.Canceled):
 		return "CANCELLED: execution context cancelled"
 	case errors.Is(err, context.DeadlineExceeded):
