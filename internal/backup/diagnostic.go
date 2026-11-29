@@ -106,6 +106,15 @@ func safeTransferError(stage string, err error) error {
 	return diagnosticError{message: stage + ": " + transferDiagnostic(err), cause: err}
 }
 
+// Stop automatic retries only for well-defined source identity or access
+// errors. Operators can retry after restoring access; file references and
+// unknown RPC/network errors must remain eligible for normal retry.
+func requiresOperator(stage string, err error) bool {
+ if stage!="download" { return false }
+ if errors.Is(err,tgservice.ErrSourceMediaChanged) { return true }
+ return tgerr.Is(err,"CHANNEL_PRIVATE","CHAT_FORBIDDEN","USER_BANNED_IN_CHANNEL")
+}
+
 func (e *Engine) recordTransferFailure(ctx context.Context, media int64, stage string, err error) error {
 	safe := safeTransferError(stage, err)
 	// Shutdown/cancellation must not overwrite administrator cancellation.
@@ -138,5 +147,9 @@ func (e *Engine) recordTransferFailure(ctx context.Context, media int64, stage s
 	}
 	var cloudBackoff *storage.BackoffError
 	if errors.As(err, &cloudBackoff) { return river.JobSnooze(cloudBackoff.Wait) }
+ // The failure is recorded first. Do not set cancelled_at: this is a
+ // recoverable operator-action failure, not an administrator cancellation.
+ // The existing terminal-job retry path can reactivate this same task.
+ if requiresOperator(stage,err) { return river.JobCancel(safe) }
 	return safe
 }
