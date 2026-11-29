@@ -29,6 +29,7 @@ func transferDiagnostic(err error) string {
 	}
 	var backoff *tgservice.BackoffError
 	if errors.As(err, &backoff) {
+		if backoff.Network { return fmt.Sprintf("TELEGRAM_NETWORK: wait %s", backoff.Wait) }
 		return fmt.Sprintf("TELEGRAM_RATE_LIMIT: wait %s", backoff.Wait)
 	}
 	if rpc, ok := tgerr.As(err); ok {
