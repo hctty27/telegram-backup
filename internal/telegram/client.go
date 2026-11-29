@@ -110,12 +110,13 @@ func(s *Service)recordBackoff(id int64,err error)error{
   var seconds float64
   dbErr:=s.Pool.QueryRow(save,`UPDATE telegram_accounts SET
    network_failures=CASE WHEN network_wait_until>'-infinity'::timestamptz THEN 3 ELSE least(3,network_failures+1) END,
-   network_wait_until=CASE WHEN network_wait_until>'-infinity'::timestamptz OR network_failures>=2 THEN greatest(network_wait_until,now()+interval '60 seconds') ELSE network_wait_until END
+   network_backoff_level=CASE WHEN network_wait_until>'-infinity'::timestamptz THEN least(5,network_backoff_level+1) ELSE 0 END,
+   network_wait_until=CASE WHEN network_wait_until>'-infinity'::timestamptz OR network_failures>=2 THEN greatest(network_wait_until,now()+make_interval(secs=>least(900.0,60.0*power(2::double precision,CASE WHEN network_wait_until>'-infinity'::timestamptz THEN least(5,network_backoff_level+1) ELSE 0 END)*(1.0+random()*0.1)))) ELSE network_wait_until END
    WHERE id=$1 RETURNING CASE WHEN network_wait_until>now() THEN extract(epoch FROM network_wait_until-now())::float8 ELSE 0 END`,id).Scan(&seconds)
   if dbErr!=nil{return dbErr}
   if seconds>0{return &BackoffError{Wait:time.Duration(seconds*float64(time.Second))+time.Second,Network:true}}
  }else if err==nil{
-  if _,dbErr:=s.Pool.Exec(save,"UPDATE telegram_accounts SET network_failures=0,network_wait_until='-infinity' WHERE id=$1 AND network_wait_until<=now() AND (network_failures<>0 OR network_wait_until>'-infinity')",id);dbErr!=nil{return dbErr}
+  if _,dbErr:=s.Pool.Exec(save,"UPDATE telegram_accounts SET network_failures=0,network_backoff_level=0,network_wait_until='-infinity' WHERE id=$1 AND network_wait_until<=now() AND (network_failures<>0 OR network_wait_until>'-infinity')",id);dbErr!=nil{return dbErr}
  }else{
   // Non-network errors break the consecutive-failure sequence without
   // prematurely clearing an existing cooldown.
