@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+ "io"
 	"strings"
 	"testing"
 
 	"github.com/gotd/td/tgerr"
+ tgservice "github.com/hctty27/telegram-backup/internal/telegram"
 )
 
 func TestTransferDiagnostic(t *testing.T) {
@@ -40,4 +42,22 @@ func TestTransferDiagnostic(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRequiresOperator(t *testing.T) {
+ cases:=[]struct{stage string;err error;want bool}{
+  {"download",fmt.Errorf("wrapped: %w",tgservice.ErrSourceMediaChanged),true},
+  {"download",errors.Join(tgservice.ErrSourceMediaChanged,io.ErrShortWrite),true},
+  {"download",tgerr.New(406,"CHANNEL_PRIVATE"),true},
+  {"download",tgerr.New(403,"CHAT_FORBIDDEN"),true},
+  {"download",tgerr.New(400,"FILE_REFERENCE_EXPIRED"),false},
+  {"download",tgerr.New(400,"FILE_REFERENCE_INVALID"),false},
+  {"download",tgerr.New(420,"FLOOD_WAIT_60"),false},
+  {"download",tgerr.New(401,"SESSION_REVOKED"),false},
+  {"download",tgerr.New(400,"MSG_ID_INVALID"),false},
+  {"download",context.DeadlineExceeded,false},
+  {"download",errors.New("media missing or changed since discovery"),false},
+  {"upload",tgservice.ErrSourceMediaChanged,false},
+ }
+ for _,tc:=range cases{if got:=requiresOperator(tc.stage,tc.err);got!=tc.want{t.Errorf("%s %v: got %v want %v",tc.stage,tc.err,got,tc.want)}}
 }
