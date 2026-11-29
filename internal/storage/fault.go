@@ -2,6 +2,7 @@ package storage
 
 import (
 	"errors"
+	"math/rand/v2"
 	"strings"
 	"time"
 )
@@ -71,4 +72,15 @@ func cooldownFor(code FaultCode) time.Duration {
 func networkFailureCount(previous int, probing bool) int {
 	if probing { return 3 }
 	return min(3, previous+1)
+}
+
+// Recovery backoff increases only after repeated failed provider probes.
+// Jitter desynchronizes independent remotes; never reduce the base delay.
+// Authorization and quota retain the separate fixed recovery interval.
+func recoveryDelay(code FaultCode, level int) time.Duration {
+ base:=cooldownFor(code)
+ if code!=RateLimited&&code!=NetworkFailure{return base}
+ level=max(0,min(5,level))
+ delay:=min(15*time.Minute,base*time.Duration(1<<level))
+ return min(15*time.Minute,delay+time.Duration(rand.Int64N(int64(delay/10)+1)))
 }
