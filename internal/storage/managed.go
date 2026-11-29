@@ -103,7 +103,8 @@ func(m *Managed)withRemote(ctx context.Context,name string,fn func(*Rclone)error
  var encrypted []byte
  var waitSeconds float64
  var cooldownCode string
- if err=m.Pool.QueryRow(ctx,"SELECT config_ciphertext,CASE WHEN cooldown_until>now() THEN extract(epoch FROM cooldown_until-now())::float8 ELSE 0 END,cooldown_code FROM storage_remotes WHERE name=$1 AND kind='drive' AND enabled AND key_version=1",name).Scan(&encrypted,&waitSeconds,&cooldownCode);err!=nil{return errors.New("managed remote unavailable")}
+ var networkFailures int
+ if err=m.Pool.QueryRow(ctx,"SELECT config_ciphertext,CASE WHEN cooldown_until>now() THEN extract(epoch FROM cooldown_until-now())::float8 ELSE 0 END,cooldown_code,network_failures FROM storage_remotes WHERE name=$1 AND kind='drive' AND enabled AND key_version=1",name).Scan(&encrypted,&waitSeconds,&cooldownCode,&networkFailures);err!=nil{return errors.New("managed remote unavailable")}
  if waitSeconds>0{return &BackoffError{Code:FaultCode(cooldownCode),Wait:time.Duration(waitSeconds*float64(time.Second))+time.Second}}
  plain,err:=m.Box.Open(purpose(name),encrypted);if err!=nil{return err};defer clear(plain)
  p,cleanup,err:=m.tempConfig(plain);if err!=nil{return err};defer cleanup()
@@ -112,13 +113,36 @@ func(m *Managed)withRemote(ctx context.Context,name string,fn func(*Rclone)error
  // before another upload can make a provider request.
  var provider *ProviderError
  if errors.As(opErr,&provider){
-  if wait:=cooldownFor(provider.Code);wait>0{
+  if provider.Code==NetworkFailure{
+   // The existing per-remote lock serializes the first operation after
+   // expiration, so a failed probe reopens immediately.
+   networkFailures=min(3,networkFailures+1)
+   if cooldownCode!=""{networkFailures=3}
+  }else{networkFailures=0}
+  if wait:=cooldownFor(provider.Code);wait>0&&(provider.Code!=NetworkFailure||networkFailures>=3){
    save,cancel:=context.WithTimeout(context.Background(),5*time.Second)
-   tag,dbErr:=m.Pool.Exec(save,"UPDATE storage_remotes SET cooldown_until=greatest(cooldown_until,now()+make_interval(secs=>$2)),cooldown_code=$3 WHERE name=$1",name,wait.Seconds(),string(provider.Code))
+   tag,dbErr:=m.Pool.Exec(save,"UPDATE storage_remotes SET cooldown_until=greatest(cooldown_until,now()+make_interval(secs=>$2)),cooldown_code=$3,network_failures=$4 WHERE name=$1",name,wait.Seconds(),string(provider.Code),networkFailures)
    cancel()
    if dbErr!=nil||tag.RowsAffected()!=1{return errors.New("could not persist storage cooldown")}
    opErr=&BackoffError{Code:provider.Code,Wait:wait}
+  }else if provider.Code==NetworkFailure{
+   save,cancel:=context.WithTimeout(context.Background(),5*time.Second)
+   tag,dbErr:=m.Pool.Exec(save,"UPDATE storage_remotes SET network_failures=$2 WHERE name=$1",name,networkFailures)
+   cancel()
+   if dbErr!=nil||tag.RowsAffected()!=1{return errors.New("could not persist storage failure count")}
   }
+ }else if opErr==nil{
+  // Close only on a successful provider operation, not a cancelled or
+  // unknown failure. Never shorten an active cooldown.
+  save,cancel:=context.WithTimeout(context.Background(),5*time.Second)
+  tag,dbErr:=m.Pool.Exec(save,"UPDATE storage_remotes SET network_failures=0,cooldown_code='',cooldown_until='-infinity' WHERE name=$1 AND cooldown_until<=now()",name)
+  cancel()
+  if dbErr!=nil||tag.RowsAffected()!=1{return errors.New("could not clear storage fault state")}
+ }else if networkFailures>0&&cooldownCode==""&&!errors.Is(opErr,context.Canceled){
+  save,cancel:=context.WithTimeout(context.Background(),5*time.Second)
+  _,dbErr:=m.Pool.Exec(save,"UPDATE storage_remotes SET network_failures=0 WHERE name=$1",name)
+  cancel()
+  if dbErr!=nil{return errors.New("could not reset storage failure count")}
  }
  updated,err:=readConfig(p);if err!=nil{return err};defer clear(updated)
  sealed,err:=m.Box.Seal(purpose(name),updated);if err!=nil{return err}
