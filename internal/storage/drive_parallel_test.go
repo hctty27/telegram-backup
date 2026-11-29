@@ -149,3 +149,14 @@ func TestDriveVerificationRejectsDifferentObject(t *testing.T){
   v:=f;change(&v);if _,err:=verifyDriveObject(v,"parent","a",p);err==nil{t.Fatal("invalid remote verified")}
  }
 }
+
+func TestNativeDriveLegacyTokenCompatibility(t *testing.T){
+ cfg:=testDrive()
+ cfg.Token = "{\"access_token\":\"legacy-access\",\"refresh_token\":\"legacy-refresh\",\"expiry\":\"2026-12-01T00:00:00Z\"}"
+ raw,err:=driveINI(cfg);if err!=nil{t.Fatal(err)}
+ c,err:=parseDriveCredentials(cfg.Name,raw)
+ if err!=nil||c.token.Type!="Bearer"||c.token.Access!="legacy-access"||c.config.RootFolderID!=cfg.RootFolderID{t.Fatalf("legacy credentials incompatible: %v",err)}
+ cfg.Token = "{\"access_token\":\"a\",\"refresh_token\":\"r\",\"token_type\":\"unsupported\"}"
+ raw,err=driveINI(cfg);if err!=nil{t.Fatal(err)}
+ if _,err=parseDriveCredentials(cfg.Name,raw);err==nil{t.Fatal("invalid token type accepted")}
+}
