@@ -70,9 +70,10 @@ func(r *Rclone)UploadVerified(ctx context.Context,source,remote,key string)(Veri
  // listing error as absence. A missing destination is only a successful
  // inventory containing zero exact-name matches.
  if parent!=""{
-  cmd:=r.command(ctx,"mkdir",remote+":"+parent)
-  cmd.Stdout=io.Discard;cmd.Stderr=io.Discard
-  if err=cmd.Run();err!=nil{return result,errors.New("remote parent unavailable")}
+  cmd:=r.command(ctx,"mkdir",remote+":"+parent,"--use-json-log")
+  logs:=&statsWriter{}
+  cmd.Stdout=io.Discard;cmd.Stderr=logs
+  if err=cmd.Run();err!=nil{return result,logs.failure(ctx,"remote parent unavailable")}
  }
  matches,err:=r.inventory(ctx,remote,parent,path.Base(key))
  if err!=nil{return result,err}
@@ -85,8 +86,9 @@ func(r *Rclone)UploadVerified(ctx context.Context,source,remote,key string)(Veri
  // rclone version supplies an additional guard between inventory and copy.
  // No high-level automatic copy retry: a job retry runs preflight again.
  cmd:=r.command(ctx,"copyto",source,dest,"--immutable","--checksum","--retries","1","--low-level-retries","10","--use-json-log","--stats","1s","--stats-log-level","NOTICE")
- cmd.Stdout=io.Discard;cmd.Stderr=&statsWriter{report:func(n int64){monitor.Report(ctx,n)}}
- if err=cmd.Run();err!=nil{return result,errors.New("cloud upload failed")}
+ logs:=&statsWriter{report:func(n int64){monitor.Report(ctx,n)}}
+ cmd.Stdout=io.Discard;cmd.Stderr=logs
+ if err=cmd.Run();err!=nil{return result,logs.failure(ctx,"cloud upload failed")}
  matches,err=r.inventory(ctx,remote,parent,path.Base(key))
  if err!=nil{return result,err}
  return r.verifyObject(ctx,dest,matches,n,localSHA,localMD)
@@ -94,9 +96,10 @@ func(r *Rclone)UploadVerified(ctx context.Context,source,remote,key string)(Veri
 func(r *Rclone)inventory(ctx context.Context,remote,parent,name string)([]object,error){
  var out cappedBuffer
  // Include directories so a same-name directory is a conflict too.
- cmd:=r.command(ctx,"lsjson",remote+":"+parent,"--hash")
- cmd.Stdout=&out;cmd.Stderr=io.Discard
- if err:=cmd.Run();err!=nil{return nil,errors.New("remote inventory failed")}
+ cmd:=r.command(ctx,"lsjson",remote+":"+parent,"--hash","--use-json-log")
+ logs:=&statsWriter{}
+ cmd.Stdout=&out;cmd.Stderr=logs
+ if err:=cmd.Run();err!=nil{return nil,logs.failure(ctx,"remote inventory failed")}
  var entries []object
  if err:=json.Unmarshal(out.data,&entries);err!=nil||entries==nil{return nil,errors.New("invalid remote inventory")}
  var matches []object
@@ -116,9 +119,11 @@ func(r *Rclone)verifyObject(ctx context.Context,dest string,matches []object,n i
   // another local file. Bound readback to the declared verified size.
   remoteHash:=sha256.New()
   w:=&exactHashWriter{w:remoteHash,left:n}
-  cmd:=r.command(ctx,"cat",dest)
-  cmd.Stdout=w;cmd.Stderr=io.Discard
-  if err:=cmd.Run();err!=nil||w.left!=0||hex.EncodeToString(remoteHash.Sum(nil))!=localSHA{return result,errors.New("remote readback verification failed")}
+  cmd:=r.command(ctx,"cat",dest,"--use-json-log")
+  logs:=&statsWriter{}
+  cmd.Stdout=w;cmd.Stderr=logs
+  if err:=cmd.Run();err!=nil{return result,logs.failure(ctx,"remote readback verification failed")}
+  if w.left!=0||hex.EncodeToString(remoteHash.Sum(nil))!=localSHA{return result,errors.New("remote readback verification failed")}
  }
  monitor.Report(ctx,n)
  return Verified{ID:item.ID,Bytes:n,SHA256:localSHA},nil
@@ -155,6 +160,24 @@ type statsWriter struct{
  line []byte
  dropping bool
  report func(int64)
+ fault FaultCode
+}
+func(w *statsWriter)consume(){
+ var event struct{
+  Stats *struct{Bytes int64 `json:"bytes"`} `json:"stats"`
+  Level string `json:"level"`
+  Msg string `json:"msg"`
+ }
+ if json.Unmarshal(w.line,&event)!=nil{return}
+ if w.report!=nil&&event.Stats!=nil&&event.Stats.Bytes>=0{w.report(event.Stats.Bytes)}
+ if event.Level=="error"||event.Level=="fatal"||event.Level=="warning"{
+  if code:=classifyProviderMessage(event.Msg);code!=""{w.fault=code}
+ }
+}
+func(w *statsWriter)failure(ctx context.Context,fallback string)error{
+ if !w.dropping&&len(w.line)>0{w.consume()}
+ if ctx.Err()!=nil{return ctx.Err()}
+ return providerFailure(w.fault,fallback)
 }
 func(w *statsWriter)Write(p []byte)(int,error){
  size:=len(p)
@@ -166,8 +189,7 @@ func(w *statsWriter)Write(p []byte)(int,error){
   }
   if i==len(p){break}
   if !w.dropping{
-   var event struct{Stats *struct{Bytes int64 `json:"bytes"`} `json:"stats"`}
-   if json.Unmarshal(w.line,&event)==nil&&event.Stats!=nil&&event.Stats.Bytes>=0{w.report(event.Stats.Bytes)}
+   w.consume()
   }
   w.line=w.line[:0];w.dropping=false;p=p[i+1:]
  }
