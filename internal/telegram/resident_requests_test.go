@@ -96,3 +96,65 @@ func TestResidentRecoveryProbeAndCancellation(t *testing.T) {
  if err:=awaitResidentResult(t,b.result);!errors.Is(err,fault){t.Fatalf("callback cause: %v",err)}
  if err:=awaitResidentResult(t,done);!errors.Is(err,fault){t.Fatalf("shutdown cause: %v",err)}
 }
+
+func TestResidentShutdownWaitsForWriterAndRejectsPendingRequest(t *testing.T) {
+ life,cancel:=context.WithCancelCause(context.Background())
+ defer cancel(nil)
+ requests:=make(chan request)
+ started:=make(chan struct{})
+ release:=make(chan struct{})
+ defer func(){select{case <-release:default:close(release)}}()
+ done:=make(chan error,1)
+ var calls atomic.Int32
+ go func(){done<-serveRequests(life,requests,func(context.Context)bool{return true},func(req request)error{
+  if calls.Add(1)!=1{return errors.New("pending callback unexpectedly executed")}
+  close(started)
+  <-life.Done()
+  // Simulate a writer that must finish releasing its file after cancellation.
+  <-release
+  return context.Cause(life)
+ })}()
+ active:=testResidentRequest(context.Background(),true)
+ pending:=testResidentRequest(context.Background(),false)
+ sendResidentRequest(t,requests,active)
+ awaitResidentSignal(t,started)
+ sendResidentRequest(t,requests,pending)
+ fault:=&BackoffError{Wait:time.Minute}
+ cancel(fault)
+ if err:=awaitResidentResult(t,pending.result);!errors.Is(err,fault){t.Fatalf("pending result: %v",err)}
+ select{case err:=<-done:t.Fatalf("dispatcher returned before writer exited: %v",err);default:}
+ close(release)
+ if err:=awaitResidentResult(t,active.result);!errors.Is(err,fault){t.Fatalf("active result: %v",err)}
+ if err:=awaitResidentResult(t,done);!errors.Is(err,fault){t.Fatalf("shutdown result: %v",err)}
+ if calls.Load()!=1{t.Fatalf("unexpected callback count: %d",calls.Load())}
+}
+
+func TestResidentCancelledPendingRequestDoesNotRun(t *testing.T) {
+ life,cancelLife:=context.WithCancel(context.Background())
+ defer cancelLife()
+ requests:=make(chan request)
+ started:=make(chan struct{})
+ release:=make(chan struct{})
+ defer func(){select{case <-release:default:close(release)}}()
+ done:=make(chan error,1)
+ var calls atomic.Int32
+ go func(){done<-serveRequests(life,requests,func(context.Context)bool{return true},func(req request)error{
+  if calls.Add(1)!=1{return errors.New("cancelled callback executed")}
+  close(started)
+  select{case <-release:return nil;case <-life.Done():return life.Err()}
+ })}()
+ a:=testResidentRequest(life,true)
+ ctx,cancel:=context.WithCancel(life)
+ defer cancel()
+ b:=testResidentRequest(ctx,false)
+ sendResidentRequest(t,requests,a)
+ awaitResidentSignal(t,started)
+ sendResidentRequest(t,requests,b)
+ cancel()
+ if err:=awaitResidentResult(t,b.result);!errors.Is(err,context.Canceled){t.Fatal(err)}
+ close(release)
+ if err:=awaitResidentResult(t,a.result);err!=nil{t.Fatal(err)}
+ cancelLife()
+ if err:=awaitResidentResult(t,done);!errors.Is(err,context.Canceled){t.Fatal(err)}
+ if calls.Load()!=1{t.Fatalf("unexpected callback count: %d",calls.Load())}
+}
