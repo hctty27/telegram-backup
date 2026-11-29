@@ -101,7 +101,7 @@ func(e *Engine)Sync(ctx context.Context,a queue.SyncArgs)error{
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
  peer,err:=tgservice.Peer(kind,peerID,hash);if err!=nil{return err}
  page,err:=e.Telegram.ReadPage(ctx,account,peer,int(high),int(before))
- if err!=nil{var backoff *tgservice.BackoffError;if errors.As(err,&backoff){return river.JobSnooze(backoff.Wait)};return fmt.Errorf("telegram history failed: %T",err)}
+ if err!=nil{var backoff *tgservice.BackoffError;if errors.As(err,&backoff){return river.JobSnooze(backoff.Wait)};return safeTransferError("scan",err)}
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
  // Recheck policy and cursor before committing; changes made during network I/O
  // must not cause new discoveries to use a stale destination.
@@ -162,8 +162,8 @@ func(e *Engine)Download(ctx context.Context,a queue.DownloadArgs)error{
  // single-owner directory and the atomic link in Stage are required.
  info,statErr:=os.Lstat(target)
  if statErr==nil{
-  if !info.Mode().IsRegular()||info.Size()!=expected{return errors.New("staged file conflict; operator inspection required")}
-  if err=transfer.RecoverPublished(e.Root,a.MediaID);err!=nil{return err}
+  if !info.Mode().IsRegular()||info.Size()!=expected{return e.recordTransferFailure(ctx,a.MediaID,"download",errors.New("staged file conflict; operator inspection required"))}
+  if err=transfer.RecoverPublished(e.Root,a.MediaID);err!=nil{return e.recordTransferFailure(ctx,a.MediaID,"download",err)}
  }else if errors.Is(statErr,os.ErrNotExist){
   progressCtx,end:=e.Progress.Begin(ctx,fmt.Sprintf("download:%d",a.MediaID),a.MediaID,"download",expected)
   identity:=fmt.Sprintf("%d/%s/%d/%d/%s",account,kind,peerID,msgID,key)
@@ -176,8 +176,8 @@ func(e *Engine)Download(ctx context.Context,a queue.DownloadArgs)error{
    tag,dbErr:=e.Pool.Exec(ctx,"UPDATE media_files SET state='retry_wait',last_error='waiting for disk space',updated_at=now() WHERE id=$1 AND cancelled_at IS NULL",a.MediaID)
    if dbErr!=nil{return dbErr};if tag.RowsAffected()==0{return cancelledTransfer()};return river.JobSnooze(30*time.Second)
   }
-  if err!=nil{var backoff *tgservice.BackoffError;if errors.As(err,&backoff){return river.JobSnooze(backoff.Wait)};return fmt.Errorf("media download failed: %T",err)}
- }else{return statErr}
+  if err!=nil{return e.recordTransferFailure(ctx,a.MediaID,"download",err)}
+ }else{return e.recordTransferFailure(ctx,a.MediaID,"download",statErr)}
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
  tag,err=tx.Exec(ctx,"UPDATE media_files SET state='downloaded',local_path=$2,staged_bytes=$3,last_error=NULL,updated_at=now() WHERE id=$1 AND cancelled_at IS NULL",a.MediaID,target,expected);if err!=nil{return err};if tag.RowsAffected()==0{return cancelledTransfer()}
  rows,err:=tx.Query(ctx,"SELECT id FROM media_replicas WHERE media_id=$1 AND state<>'verified'",a.MediaID);if err!=nil{return err}
@@ -197,11 +197,11 @@ func(e *Engine)Upload(ctx context.Context,a queue.UploadArgs)error{
  FROM media_replicas p JOIN media_files f ON f.id=p.media_id JOIN messages m ON m.id=f.message_id LEFT JOIN backup_policies b ON b.chat_id=m.chat_id JOIN storage_remotes r ON r.id=p.remote_id WHERE p.id=$1`,a.ReplicaID).Scan(&media,&expected,&local,&remote,&key,&state,&enabled,&cancelled)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err};if cancelled{return cancelledTransfer()};if state=="verified"{return nil}
  if err=transferPaused(enabled);err!=nil{return err}
- if local!=filepath.Join(e.Root,fmt.Sprintf("%d.media",media)){return errors.New("unexpected staging path")}
- info,err:=os.Lstat(local);if err!=nil||!info.Mode().IsRegular()||info.Size()!=expected{return errors.New("staged file missing or changed")}
+ if local!=filepath.Join(e.Root,fmt.Sprintf("%d.media",media)){return e.recordTransferFailure(ctx,media,"upload",errors.New("unexpected staging path"))}
+ info,err:=os.Lstat(local);if err!=nil||!info.Mode().IsRegular()||info.Size()!=expected{return e.recordTransferFailure(ctx,media,"upload",errors.New("staged file missing or changed"))}
  tag,err:=e.Pool.Exec(ctx,"UPDATE media_files SET state='uploading',updated_at=now() WHERE id=$1 AND cancelled_at IS NULL AND state IN ('downloaded','uploading','verifying')",media);if err!=nil{return err};if tag.RowsAffected()==0{return cancelledTransfer()}
  progressCtx,end:=e.Progress.Begin(ctx,fmt.Sprintf("upload:%d",a.ReplicaID),media,"upload",expected)
- v,err:=e.Cloud.UploadVerified(progressCtx,local,remote,key);end();if err!=nil{return err};if v.Bytes!=expected{return errors.New("verified size mismatch")}
+ v,err:=e.Cloud.UploadVerified(progressCtx,local,remote,key);end();if err!=nil{return e.recordTransferFailure(ctx,media,"upload",err)};if v.Bytes!=expected{return e.recordTransferFailure(ctx,media,"upload",errors.New("verified size mismatch"))}
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
  // Serialize final verification and the decision to clean up across replicas.
  var locked int64
