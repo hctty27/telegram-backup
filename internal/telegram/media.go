@@ -13,6 +13,7 @@ import (
  "github.com/gotd/td/telegram/query/dialogs"
  "github.com/gotd/td/telegram/query/messages"
  "github.com/gotd/td/tg"
+ "github.com/hctty27/telegram-backup/internal/monitor"
 )
 
 type Media struct{
@@ -149,7 +150,9 @@ func(s *Service)Fetch(ctx context.Context,account int64,peer tg.InputPeerClass,m
   list,err:=query.Messages(c.API()).GetMessagesWithEntities(ctx,peer,msgID);if err!=nil{return err}
   for _,e:=range list{
    m,loc,ok:=resolveMedia(e,key);if !ok||m.MessageID!=msgID||m.Key!=key||m.Size!=expected||!samePeer(peer,e.Peer){continue}
-   _,err=c.Download(loc).WithSize(expected).WithVerify(true).WithOffset(offset).Stream(ctx,w);return err
+   streamCtx,watch:=monitor.WatchIdle(ctx,monitor.DownloadIdleTimeout)
+   _,err=c.Download(loc).WithSize(expected).WithVerify(true).WithOffset(offset).Stream(streamCtx,watch.Writer(w))
+   return watch.Finish(streamCtx,err)
   }
   return errors.New("media missing or changed since discovery")
  })
