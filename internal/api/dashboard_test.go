@@ -23,7 +23,7 @@ func TestDashboardAuthentication(t *testing.T){
  }
  r,err:=NewDashboardRouter(pool,"12345678",assets)
  if err!=nil{t.Fatal(err)}
- for _,url:=range []string{"/api/version","/api/overview","/api/accounts","/api/chats","/api/tasks","/api/archive","/api/storage"}{
+ for _,url:=range []string{"/api/version","/api/overview","/api/accounts","/api/chats","/api/tasks","/api/tasks/1/source","/api/archive","/api/storage"}{
   req:=httptest.NewRequest(http.MethodGet,url,nil)
   w:=httptest.NewRecorder();r.ServeHTTP(w,req)
   if w.Code!=http.StatusUnauthorized{t.Fatalf("%s: %d",url,w.Code)}

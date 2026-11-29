@@ -26,6 +26,7 @@ type Media struct{
  MessageID int
  DCID int
  GroupedID int64
+ Text string
  Date time.Time
  Key,Name,MIME string
  Size int64
@@ -92,7 +93,7 @@ func selectPhoto(sizes []tg.PhotoSizeClass, requested string) (photoVariant, boo
 // legacy photo key pins the previous variant, preserving pending/resumed jobs.
 func resolveMedia(e messages.Elem, requestedKey string)(Media,tg.InputFileLocationClass,bool){
  msg,ok:=e.Msg.(*tg.Message);if !ok{return Media{},nil,false}
- m:=Media{MessageID:msg.ID,GroupedID:msg.GroupedID,Date:time.Unix(int64(msg.Date),0).UTC()}
+ m:=Media{MessageID:msg.ID,GroupedID:msg.GroupedID,Text:msg.Message,Date:time.Unix(int64(msg.Date),0).UTC()}
  if photo,ok:=e.Photo();ok{
   prefix:=fmt.Sprintf("photo:%d:",photo.ID)
   requested:=""
