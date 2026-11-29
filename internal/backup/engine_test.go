@@ -26,6 +26,15 @@ func(sourceStub)ReadPage(_ context.Context,_ int64,_ tg.InputPeerClass,min,befor
  return tgservice.Page{Media:[]tgservice.Media{{MessageID:42,Date:time.Unix(1700000000,0),Key:"document:123",Name:"test.mp4",MIME:"video/mp4",Size:3}},First:42,Last:42,Count:1,Complete:true},nil
 }
 func(sourceStub)Fetch(_ context.Context,_ int64,_ tg.InputPeerClass,_ int,_ string,_ int64,_ int64,w io.Writer)error{_,err:=io.WriteString(w,"abc");return err}
+type rescanRaceSource struct{
+ sourceStub
+ beforeReturn func() error
+}
+func(s rescanRaceSource)ReadPage(ctx context.Context,account int64,peer tg.InputPeerClass,min,before int)(tgservice.Page,error){
+ page,err:=s.sourceStub.ReadPage(ctx,account,peer,min,before)
+ if err==nil{err=s.beforeReturn()}
+ return page,err
+}
 type cloudStub struct{}
 func(cloudStub)TestRemote(context.Context,string)error{return nil}
 func(cloudStub)UploadVerified(_ context.Context,p,_,_ string)(storage.Verified,error){
@@ -84,6 +93,21 @@ func TestDurablePipeline(t *testing.T){
  var count int
  if err=pool.QueryRow(ctx,"SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=$1",chat).Scan(&count);err!=nil||count!=1{t.Fatalf("media dedup: count=%d err=%v",count,err)}
  if err=pool.QueryRow(ctx,"SELECT f.id,p.id FROM media_files f JOIN messages m ON m.id=f.message_id JOIN media_replicas p ON p.media_id=f.id WHERE m.chat_id=$1",chat).Scan(&media,&replica);err!=nil{t.Fatal(err)}
+ // The committed counter counts traversal, not subsequent incremental polls.
+ var scanned int64
+ if err=pool.QueryRow(ctx,"SELECT history_scanned_messages FROM sync_checkpoints WHERE chat_id=$1",chat).Scan(&scanned);err!=nil||scanned!=1{t.Fatalf("history count=%d: %v",scanned,err)}
+ // Simulate an administrator rescan while an old scan is in flight.
+ // The generation fence also works if cursor values happen to be identical.
+ e.Telegram=rescanRaceSource{beforeReturn:func()error{
+  _,err:=pool.Exec(ctx,"UPDATE sync_checkpoints SET scan_generation=scan_generation+1,incremental_high_water=0,history_before_id=NULL,scan_high_water=0,history_complete=false,history_scanned_messages=0,next_scan_at=now() WHERE chat_id=$1",chat)
+  return err
+ }}
+ if err=e.Sync(ctx,queue.SyncArgs{ChatID:chat});err!=nil{t.Fatal(err)}
+ var complete bool
+ if err=pool.QueryRow(ctx,"SELECT history_complete,history_scanned_messages,incremental_high_water FROM sync_checkpoints WHERE chat_id=$1",chat).Scan(&complete,&scanned,&high);err!=nil||complete||scanned!=0||high!=0{t.Fatalf("stale scan committed: complete=%v count=%d high=%d err=%v",complete,scanned,high,err)}
+ e.Telegram=sourceStub{}
+ if err=e.Sync(ctx,queue.SyncArgs{ChatID:chat});err!=nil{t.Fatal(err)}
+ if err=pool.QueryRow(ctx,"SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=$1",chat).Scan(&count);err!=nil||count!=1{t.Fatalf("rescan duplicated media: %d %v",count,err)}
  // A cancelled discovery remains deduplicated and cannot be admitted or downloaded.
  if _,err=pool.Exec(ctx,"UPDATE media_files SET cancelled_at=now() WHERE id=$1",media);err!=nil{t.Fatal(err)}
  if err=e.IngestLive(ctx,event);err!=nil{t.Fatal(err)}
