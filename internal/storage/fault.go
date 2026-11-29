@@ -13,6 +13,7 @@ const (
 	RateLimited FaultCode = "DRIVE_RATE_LIMIT"
 	Authorization FaultCode = "DRIVE_AUTHORIZATION"
 	QuotaExceeded FaultCode = "DRIVE_QUOTA"
+	NetworkFailure FaultCode = "DRIVE_NETWORK"
 )
 
 type ProviderError struct { Code FaultCode }
@@ -40,6 +41,15 @@ func classifyProviderMessage(msg string) FaultCode {
 	if strings.Contains(msg, "googleapi: error 403") && strings.Contains(msg, "storagequotaexceeded") {
 		return QuotaExceeded
 	}
+	// Require transport-specific markers; a generic file error or HTTP 403
+	// is not sufficient evidence of a shared network outage.
+	if strings.Contains(msg, "dial tcp") && (strings.Contains(msg, "i/o timeout") || strings.Contains(msg, "connection refused") || strings.Contains(msg, "no such host")) ||
+		strings.Contains(msg, "tls handshake timeout") ||
+		strings.Contains(msg, "googleapi: error 502") ||
+		strings.Contains(msg, "googleapi: error 503") ||
+		strings.Contains(msg, "googleapi: error 504") {
+		return NetworkFailure
+	}
 	return ""
 }
 
@@ -50,7 +60,7 @@ func providerFailure(code FaultCode, fallback string) error {
 
 func cooldownFor(code FaultCode) time.Duration {
 	switch code {
-	case RateLimited: return time.Minute
+	case RateLimited, NetworkFailure: return time.Minute
 	case Authorization, QuotaExceeded: return 15*time.Minute
 	default: return 0
 	}
