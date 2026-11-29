@@ -250,6 +250,34 @@ func(a *Actions)Routes(r chi.Router){
    WHERE s.chat_id=$1 AND p.chat_id=s.chat_id AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.enabled) AND (p.backup_mode<>'history' OR NOT s.history_complete)`,id)
   if err!=nil||tag.RowsAffected()!=1{fail(w);return};reply(w,map[string]bool{"ok":true})
  })
+ // Rescan only within the existing immutable scope. Resetting the cursor
+ // deliberately revisits source messages, not media tasks or remote objects.
+ r.Post("/chats/{id}/rescan-history",func(w http.ResponseWriter,r *http.Request){
+  id,err:=idParam(r)
+  var req struct{Confirm bool `json:"confirm"`}
+  if err!=nil||decode(w,r,&req)!=nil||!req.Confirm{fail(w);return}
+  ctx:=r.Context()
+  tx,err:=a.Pool.Begin(ctx);if err!=nil{fail(w);return};defer tx.Rollback(ctx)
+  var locked int64
+  if err=tx.QueryRow(ctx,"SELECT id FROM telegram_chats WHERE id=$1 FOR UPDATE",id).Scan(&locked);err!=nil{fail(w);return}
+  var mode,state string
+  var boundary int64
+  err=tx.QueryRow(ctx,"SELECT backup_mode,desired_state,coalesce(boundary_message_id,0) FROM backup_policies WHERE chat_id=$1 FOR UPDATE",id).Scan(&mode,&state,&boundary)
+  if err!=nil{fail(w);return}
+  if state!="running"||(mode!="all"&&mode!="history"){http.Error(w,"rescan requires running history-capable backup policy",409);return}
+  var before any
+  if mode=="history"&&boundary<2147483647{before=boundary+1}
+  // Bump generation even when the previous cursor equals the reset cursor;
+  // a stale in-flight page cannot commit to the new traversal.
+  _,err=tx.Exec(ctx,`INSERT INTO sync_checkpoints(chat_id,history_before_id,scan_generation)
+   VALUES($1,$2,1) ON CONFLICT(chat_id) DO UPDATE SET incremental_high_water=0,
+   history_before_id=EXCLUDED.history_before_id,scan_high_water=0,history_complete=false,
+   history_scanned_messages=0,last_scan_error=NULL,last_scan_error_at=NULL,
+   scan_generation=sync_checkpoints.scan_generation+1,next_scan_at=now()`,id,before)
+  if err!=nil{fail(w);return}
+  if tx.Commit(ctx)!=nil{fail(w);return}
+  reply(w,map[string]bool{"ok":true})
+ })
  // Persist cancellation and signal active River transfers in the same transaction.
  // Lock the media first, as admission and stage handoff also update that row.
  r.Post("/tasks/{id}/cancel",func(w http.ResponseWriter,r *http.Request){
