@@ -8,6 +8,7 @@ import (
  "strings"
  "time"
 
+ "github.com/gotd/td/bin"
  gotd "github.com/gotd/td/telegram"
  "github.com/gotd/td/telegram/query"
  "github.com/gotd/td/telegram/query/dialogs"
@@ -23,6 +24,7 @@ var ErrSourceMediaChanged=errors.New("media missing or changed since discovery")
 
 type Media struct{
  MessageID int
+ DCID int
  GroupedID int64
  Date time.Time
  Key,Name,MIME string
@@ -100,6 +102,7 @@ func resolveMedia(e messages.Elem, requestedKey string)(Media,tg.InputFileLocati
    if requested==""{return Media{},nil,false}
   }
   v,ok:=selectPhoto(photo.Sizes,requested);if !ok{return Media{},nil,false}
+  m.DCID=photo.DCID
   m.Key=prefix+v.kind
   m.Size=v.size
   m.Name=fmt.Sprintf("photo%d_%s.jpg",photo.ID,time.Unix(int64(photo.Date),0).Format("2006-01-02_15-04-05"))
@@ -111,6 +114,7 @@ func resolveMedia(e messages.Elem, requestedKey string)(Media,tg.InputFileLocati
  doc,ok:=e.Document();if !ok{return Media{},nil,false}
  m.Key=fmt.Sprintf("document:%d",loc.ID)
  if requestedKey!=""&&m.Key!=requestedKey{return Media{},nil,false}
+ m.DCID=doc.DCID
  m.Size=doc.Size
  m.Name,m.MIME=file.Name,file.MIMEType
  if m.Name==""{m.Name=fmt.Sprintf("message-%d.bin",msg.ID)}
@@ -146,16 +150,50 @@ func(s *Service)ReadPage(ctx context.Context,account int64,peer tg.InputPeerClas
  return p,err
 }
 
+// Fetch diagnostics identify the operation without exposing request payloads.
+type fetchPhaseError struct{ phase string; cause error }
+func(e *fetchPhaseError)Error()string{return "telegram "+e.phase+" failed"}
+func(e *fetchPhaseError)Unwrap()error{return e.cause}
+func withFetchPhase(phase string,err error)error{
+ if err==nil{return nil}
+ var existing *fetchPhaseError
+ if errors.As(err,&existing){return err}
+ return &fetchPhaseError{phase:phase,cause:err}
+}
+func FetchPhase(err error)string{
+ var e *fetchPhaseError
+ if !errors.As(err,&e){return ""}
+ switch e.phase{
+ case "message_lookup","file_dc","get_file","get_file_hashes","get_cdn_file_hashes","reupload_cdn_file","stream":return e.phase
+ default:return ""
+ }
+}
+type fileRPCInvoker struct{ next tg.Invoker }
+func(i fileRPCInvoker)Invoke(ctx context.Context,input bin.Encoder,output bin.Decoder)error{
+ err:=i.next.Invoke(ctx,input,output)
+ switch input.(type){
+ case *tg.UploadGetFileRequest:return withFetchPhase("get_file",err)
+ case *tg.UploadGetFileHashesRequest:return withFetchPhase("get_file_hashes",err)
+ case *tg.UploadGetCDNFileHashesRequest:return withFetchPhase("get_cdn_file_hashes",err)
+ case *tg.UploadReuploadCDNFileRequest:return withFetchPhase("reupload_cdn_file",err)
+ default:return err
+ }
+}
+
 // Fetch resolves a fresh Telegram file reference for every attempt, rather
 // than persisting an expiring reference. Verify the media identity and size.
 func(s *Service)Fetch(ctx context.Context,account int64,peer tg.InputPeerClass,msgID int,key string,expected,offset int64,w io.Writer)error{
  return s.Authorized(ctx,account,func(ctx context.Context,c *gotd.Client)error{
-  list,err:=query.Messages(c.API()).GetMessagesWithEntities(ctx,peer,msgID);if err!=nil{return err}
+  list,err:=query.Messages(c.API()).GetMessagesWithEntities(ctx,peer,msgID);if err!=nil{return withFetchPhase("message_lookup",err)}
   for _,e:=range list{
    m,loc,ok:=resolveMedia(e,key);if !ok||m.MessageID!=msgID||m.Key!=key||m.Size!=expected||!samePeer(peer,e.Peer){continue}
+   // The file's DC is not necessarily the account's primary DC. In
+   // particular getFileHashes may fail before getFile can redirect.
+   if m.DCID<=0{return withFetchPhase("file_dc",errors.New("media data center unavailable"))}
+   inv,err:=c.FileDC(ctx,m.DCID);if err!=nil{return withFetchPhase("file_dc",err)}
    streamCtx,watch:=monitor.WatchIdle(ctx,monitor.DownloadIdleTimeout)
-   _,err=c.Download(loc).WithSize(expected).WithVerify(true).WithOffset(offset).Stream(streamCtx,watch.Writer(w))
-   return watch.Finish(streamCtx,err)
+   _,err=c.DownloadVia(fileRPCInvoker{next:inv},loc).WithSize(expected).WithVerify(true).WithOffset(offset).Stream(streamCtx,watch.Writer(w))
+   return withFetchPhase("stream",watch.Finish(streamCtx,err))
   }
   return ErrSourceMediaChanged
  })

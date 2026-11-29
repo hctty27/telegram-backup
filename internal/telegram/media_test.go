@@ -2,6 +2,10 @@ package telegram
 
 import (
  "testing"
+ "context"
+ "errors"
+ "github.com/gotd/td/bin"
+ "github.com/gotd/td/tgerr"
 
  "github.com/gotd/td/telegram/query/messages"
  "github.com/gotd/td/tg"
@@ -41,7 +45,7 @@ func TestSelectPhotoTie(t *testing.T) {
 }
 
 func TestResolvePhotoLocation(t *testing.T) {
- photo:=&tg.Photo{ID:123,AccessHash:456,FileReference:[]byte{1},Sizes:[]tg.PhotoSizeClass{
+ photo:=&tg.Photo{ID:123,DCID:4,AccessHash:456,FileReference:[]byte{1},Sizes:[]tg.PhotoSizeClass{
   &tg.PhotoSize{Type:"y",W:1280,H:720,Size:5000},
   &tg.PhotoSize{Type:"s",W:100,H:100,Size:100},
  }}
@@ -49,16 +53,33 @@ func TestResolvePhotoLocation(t *testing.T) {
  for _,tc:=range []struct{request,want string; size int64}{{"","y",5000},{"photo:123:s","s",100}} {
   m,l,ok:=resolveMedia(e,tc.request)
   loc,typed:=l.(*tg.InputPhotoFileLocation)
-  if !ok||!typed||loc.ThumbSize!=tc.want||m.Key!="photo:123:"+tc.want||m.Size!=tc.size||loc.ID!=123{
+  if !ok||!typed||loc.ThumbSize!=tc.want||m.Key!="photo:123:"+tc.want||m.Size!=tc.size||loc.ID!=123||m.DCID!=4{
    t.Fatalf("media=%+v location=%+v ok=%v",m,l,ok)
   }
  }
  if _,_,ok:=resolveMedia(e,"photo:999:y");ok{t.Fatal("wrong photo accepted")}
 }
 func TestResolveFullDocument(t *testing.T) {
- doc:=&tg.Document{ID:123,Size:5000,MimeType:"video/mp4",Attributes:[]tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName:"original.mp4"}}}
+ doc:=&tg.Document{ID:123,DCID:5,Size:5000,MimeType:"video/mp4",Attributes:[]tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName:"original.mp4"}}}
  e:=messages.Elem{Msg:&tg.Message{ID:42,Media:&tg.MessageMediaDocument{Document:doc}}}
  m,l,ok:=resolveMedia(e,"document:123")
  loc,typed:=l.(*tg.InputDocumentFileLocation)
- if !ok||!typed||loc.ThumbSize!=""||m.Size!=5000||m.Name!="original.mp4"{t.Fatalf("media=%+v location=%+v ok=%v",m,l,ok)}
+ if !ok||!typed||loc.ThumbSize!=""||m.Size!=5000||m.Name!="original.mp4"||m.DCID!=5{t.Fatalf("media=%+v location=%+v ok=%v",m,l,ok)}
+}
+
+type failingFileInvoker struct{err error}
+func(i failingFileInvoker)Invoke(context.Context,bin.Encoder,bin.Decoder)error{return i.err}
+func TestFileRPCPhase(t *testing.T){
+ cause:=tgerr.New(400,"LOCATION_INVALID")
+ inv:=fileRPCInvoker{next:failingFileInvoker{err:cause}}
+ for _,tc:=range []struct{req bin.Encoder;phase string}{
+  {&tg.UploadGetFileRequest{},"get_file"},
+  {&tg.UploadGetFileHashesRequest{},"get_file_hashes"},
+  {&tg.UploadGetCDNFileHashesRequest{},"get_cdn_file_hashes"},
+  {&tg.UploadReuploadCDNFileRequest{},"reupload_cdn_file"},
+ }{
+  err:=withFetchPhase("stream",inv.Invoke(context.Background(),tc.req,nil))
+  if FetchPhase(err)!=tc.phase||!errors.Is(err,cause)||!tgerr.Is(err,"LOCATION_INVALID"){t.Fatalf("phase=%q error=%v",FetchPhase(err),err)}
+ }
+ if err:=(fileRPCInvoker{next:failingFileInvoker{}}).Invoke(context.Background(),&tg.UploadGetFileRequest{},nil);err!=nil{t.Fatal(err)}
 }

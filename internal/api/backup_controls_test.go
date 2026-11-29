@@ -87,8 +87,36 @@ func TestBackupStopAndRetryDatabase(t *testing.T){
  var n int
  if err=pool.QueryRow(ctx,"SELECT count(*) FROM river_job WHERE kind='media_download' AND args->>'media_id'=$1::bigint::text AND state IN ('available','pending','running','retryable','scheduled')",media).Scan(&n);err!=nil||n!=1{t.Fatalf("restored job count: %d %v",n,err)}
  post(taskPath+"/retry","",409)
-
+ // A legacy delayed job can be advanced without recreation, even at 9/10.
+ if err=pool.QueryRow(ctx,"SELECT id FROM river_job WHERE kind='media_download' AND args->>'media_id'=$1::bigint::text",media).Scan(&job);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"UPDATE river_job SET state='retryable',attempt=9,max_attempts=10,attempted_at=now(),scheduled_at=now()+interval '1 hour' WHERE id=$1",job);err!=nil{t.Fatal(err)}
+ checkBlocked:=func(code string){
+  t.Helper()
+  w:=httptest.NewRecorder();r.ServeHTTP(w,httptest.NewRequest(http.MethodPost,taskPath+"/retry",nil).WithContext(ctx))
+  if w.Code!=409||strings.TrimSpace(w.Body.String())!=code{t.Fatalf("retry rejection: %d %q want %s",w.Code,w.Body.String(),code)}
+ }
+ if _,err=pool.Exec(ctx,"UPDATE telegram_accounts SET auth_required=true WHERE id=$1",account);err!=nil{t.Fatal(err)}
+ checkBlocked("retry_telegram_auth")
+ if _,err=pool.Exec(ctx,"UPDATE telegram_accounts SET auth_required=false,flood_wait_until=now()+interval '1 minute' WHERE id=$1",account);err!=nil{t.Fatal(err)}
+ checkBlocked("retry_telegram_rate_limit")
+ if _,err=pool.Exec(ctx,"UPDATE telegram_accounts SET flood_wait_until='-infinity',network_wait_until=now()+interval '1 minute' WHERE id=$1",account);err!=nil{t.Fatal(err)}
+ checkBlocked("retry_telegram_network")
+ if _,err=pool.Exec(ctx,"UPDATE telegram_accounts SET network_wait_until='-infinity' WHERE id=$1",account);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"UPDATE storage_remotes SET cooldown_until=now()+interval '1 minute' WHERE id=$1",remote);err!=nil{t.Fatal(err)}
+ checkBlocked("retry_storage_cooldown")
+ if _,err=pool.Exec(ctx,"UPDATE storage_remotes SET cooldown_until='-infinity' WHERE id=$1",remote);err!=nil{t.Fatal(err)}
+ post(chatPath+"/backup-state",`{"running":false}`,200)
+ checkBlocked("retry_group_paused")
+ post(chatPath+"/backup-state",`{"running":true}`,200)
+ post(taskPath+"/retry","",200)
+ var attempt,maxAttempts int
+ if err=pool.QueryRow(ctx,"SELECT state::text,attempt,max_attempts FROM river_job WHERE id=$1",job).Scan(&jobState,&attempt,&maxAttempts);err!=nil||jobState!="available"||attempt!=9{t.Fatalf("advance old job: %s %d/%d %v",jobState,attempt,maxAttempts,err)}
+ // Restore the same job after exhaustion. No destructive reset of history.
+ if _,err=pool.Exec(ctx,"UPDATE river_job SET state='discarded',attempt=10,max_attempts=10,finalized_at=now() WHERE id=$1",job);err!=nil{t.Fatal(err)}
+ post(taskPath+"/retry","",200)
+ if err=pool.QueryRow(ctx,"SELECT state::text,attempt,max_attempts FROM river_job WHERE id=$1",job).Scan(&jobState,&attempt,&maxAttempts);err!=nil||jobState!="available"||maxAttempts<=attempt{t.Fatalf("restore exhausted job: %s %d/%d %v",jobState,attempt,maxAttempts,err)}
 }
+
 
 func TestAdmissionSettingsDatabase(t *testing.T){
  url:=os.Getenv("TGB_INTEGRATION_DATABASE_URL")

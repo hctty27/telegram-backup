@@ -45,7 +45,7 @@ func transferDiagnostic(err error) string {
 		case "CHANNEL_PRIVATE", "CHAT_ADMIN_REQUIRED", "CHAT_FORBIDDEN", "USER_BANNED_IN_CHANNEL":
 			return "TELEGRAM_ACCESS: access to the requested chat is restricted"
 		case "FILE_ID_INVALID", "LOCATION_INVALID", "MSG_ID_INVALID", "MESSAGE_ID_INVALID":
-			return "TELEGRAM_MEDIA_INVALID: media or message reference is invalid"
+			return "TELEGRAM_MEDIA_INVALID: "+rpc.Type
 		default:
 			return fmt.Sprintf("TELEGRAM_RPC: server returned RPC code %d (unrecognized error type)", rpc.Code)
 		}
@@ -75,10 +75,13 @@ func transferDiagnostic(err error) string {
 		}
 		return "NETWORK_ERROR: network operation failed"
 	}
+	if errors.Is(err,tgservice.ErrSourceMediaChanged){return "SOURCE_MEDIA_CHANGED: media is missing or changed since discovery"}
 	// Only exact, application-authored messages may be emitted, never arbitrary
 	// error strings (including wrapper messages).
 	for current := err; current != nil; current = errors.Unwrap(current) {
 		switch current.Error() {
+		case "media data center unavailable":
+			return "TELEGRAM_MEDIA_DC: media data center unavailable"
 		case "media missing or changed since discovery":
 			return "SOURCE_MEDIA_CHANGED: media is missing or changed since discovery"
 		case "staged file conflict; operator inspection required":
@@ -103,7 +106,9 @@ func (e diagnosticError) Error() string { return e.message }
 func (e diagnosticError) Unwrap() error { return e.cause }
 
 func safeTransferError(stage string, err error) error {
-	return diagnosticError{message: stage + ": " + transferDiagnostic(err), cause: err}
+	message:=stage + ": " + transferDiagnostic(err)
+ if phase:=tgservice.FetchPhase(err);phase!=""{message+=" [rpc="+phase+"]"}
+ return diagnosticError{message:message,cause:err}
 }
 
 // Stop automatic retries only for well-defined source identity or access
