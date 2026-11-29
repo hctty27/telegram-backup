@@ -151,9 +151,10 @@ func(r *Rclone)TestRemote(ctx context.Context,remote string)error{
  found:=false
  for _,line:=range strings.Split(string(out.data),"\n"){if strings.TrimSpace(line)==remote+":"{found=true;break}}
  if !found{return errors.New("remote not configured")}
- cmd=r.command(ctx,"lsd",remote+":","--max-depth","1")
- cmd.Stdout=io.Discard;cmd.Stderr=io.Discard
- if err=cmd.Run();err!=nil{return errors.New("remote connection test failed")}
+ cmd=r.command(ctx,"lsd",remote+":","--max-depth","1","--use-json-log")
+ logs:=&statsWriter{}
+ cmd.Stdout=io.Discard;cmd.Stderr=logs
+ if err=cmd.Run();err!=nil{return logs.failure(ctx,"remote connection test failed")}
  return nil
 }
 
