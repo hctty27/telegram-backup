@@ -7,6 +7,9 @@ import (
  "net/http"
  "os"
  "testing"
+ "strings"
+ "bytes"
+ "github.com/hctty27/telegram-backup/internal/security"
  "time"
 
  "github.com/jackc/pgx/v5/pgxpool"
@@ -40,6 +43,26 @@ func TestDriveIntentAndCooldownDatabase(t *testing.T){
  id,err=restarted.allocateDriveIntent(ctx,d,remote,"parent","media","file")
  if err!=nil||id!="stable-id"||calls!=1{t.Fatalf("intent not reused %q calls=%d: %v",id,calls,err)}
  if _,err=m.driveIntent(ctx,remote,"parent","media","folder");err==nil{t.Fatal("folder/file conflict accepted")}
+ box,err:=security.NewBox(strings.Repeat("a",64));if err!=nil{t.Fatal(err)}
+ m.Box=box;restarted.Box=box
+ p:=preparedUpload{bytes:123,sha256:strings.Repeat("b",64)}
+ checkpoint:=&managedDriveSession{m:m,remote:remote,id:id,prepared:p}
+ uri:="https://www.googleapis.com/upload/drive/v3/files?upload_id=private-session"
+ if got,err:=checkpoint.load(ctx);err!=nil||got!=""{t.Fatalf("unexpected initial checkpoint: %v",err)}
+ if err=checkpoint.save(ctx,uri);err!=nil{t.Fatal(err)}
+ var ciphertext []byte
+ if err=pool.QueryRow(ctx,"SELECT session_ciphertext FROM drive_object_intents WHERE remote_id=$1 AND object_id=$2",remote,id).Scan(&ciphertext);err!=nil{t.Fatal(err)}
+ if len(ciphertext)==0||bytes.Contains(ciphertext,[]byte(uri)){t.Fatal("checkpoint not encrypted")}
+ recovered:=&managedDriveSession{m:restarted,remote:remote,id:id,prepared:p}
+ if got,err:=recovered.load(ctx);err!=nil||got!=uri{t.Fatalf("checkpoint not recovered: %v",err)}
+ changed:=p;changed.sha256=strings.Repeat("c",64)
+ wrong:=&managedDriveSession{m:restarted,remote:remote,id:id,prepared:changed}
+ if _,err=wrong.load(ctx);err==nil{t.Fatal("checkpoint accepted changed source")}
+ if err=wrong.save(ctx,uri);err==nil{t.Fatal("changed source overwrote checkpoint")}
+ if err=restarted.clearDriveSession(ctx,remote,id);err!=nil{t.Fatal(err)}
+ if got,err:=checkpoint.load(ctx);err!=nil||got!=""{t.Fatalf("verified checkpoint not cleared: %v",err)}
+ if persisted,err:=m.driveIntent(ctx,remote,"parent","media","file");err!=nil||persisted!=id{t.Fatal("clearing session lost durable object ID")}
+
  release,err:=m.lock(ctx,name);if err!=nil{t.Fatal(err)}
  defer release()
  s,err:=m.loadDriveState(ctx,name);if err!=nil{t.Fatal(err)}
