@@ -318,6 +318,9 @@ func(a *Actions)Routes(r chi.Router){
  r.Post("/tasks/{id}/retry",func(w http.ResponseWriter,r *http.Request){
   id,err:=idParam(r);if err!=nil{fail(w);return}
   tx,err:=a.Pool.Begin(r.Context());if err!=nil{fail(w);return};defer tx.Rollback(r.Context())
+  // Acquire the shared admission lock before chat/media rows, matching
+  // scheduler order. All manual downloads compete for the same windows.
+  if err=backup.LockDownloadAdmission(r.Context(),tx);err!=nil{fail(w);return}
   // Serialize retry with group stop/restart before locking the media.
   var chatID int64
   if err=tx.QueryRow(r.Context(),`SELECT c.id FROM telegram_chats c JOIN messages m ON m.chat_id=c.id JOIN media_files f ON f.message_id=m.id WHERE f.id=$1 FOR UPDATE OF c`,id).Scan(&chatID);err!=nil{fail(w);return}
@@ -342,6 +345,11 @@ func(a *Actions)Routes(r chi.Router){
    JOIN telegram_accounts t ON t.id=c.account_id WHERE p.chat_id=$1`,chatID,state,id).Scan(&allowed)
   if err!=nil{fail(w);return}
   if !allowed{http.Error(w,"retry blocked by backup policy or provider cooldown",409);return}
+  if (state=="discovered"||state=="downloading"||state=="retry_wait")&&!(cancelled&&!enqueued&&state=="discovered"){
+   room,err:=backup.ManualDownloadRoom(r.Context(),tx,chatID)
+   if err!=nil{fail(w);return}
+   if !room{http.Error(w,"download admission window full; retry later",409);return}
+  }
   // Never recreate work while an active job exists. A single delayed job
   // can be promoted through River's transactional retry API, preserving ID.
   active,err:=activeMediaJob(r.Context(),tx,id);if err!=nil{fail(w);return}
