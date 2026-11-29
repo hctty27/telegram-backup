@@ -21,6 +21,7 @@ type LiveEvent struct {
 type LiveHandler func(context.Context,LiveEvent)error
 type request struct{
  ctx context.Context
+ parallel bool
  fn func(context.Context,*gotd.Client)error
  result chan error
 }
@@ -54,9 +55,12 @@ func(r *Residents)get(id int64)(*resident,error){
  return c,nil
 }
 func(r *Residents)Do(ctx context.Context,id int64,fn func(context.Context,*gotd.Client)error)error{
+ return r.do(ctx,id,false,fn)
+}
+func(r *Residents)do(ctx context.Context,id int64,parallel bool,fn func(context.Context,*gotd.Client)error)error{
  if err:=r.service.checkBackoff(ctx,id);err!=nil{return err}
  c,err:=r.get(id);if err!=nil{return err}
- req:=request{ctx:ctx,fn:fn,result:make(chan error,1)}
+ req:=request{ctx:ctx,parallel:parallel,fn:fn,result:make(chan error,1)}
  select{case c.requests<-req:case <-c.done:if err:=r.service.checkBackoff(ctx,id);err!=nil{return err};return errors.New("Telegram connection unavailable");case <-ctx.Done():return ctx.Err()}
  // Wait for accepted operations to exit before releasing their writer or file.
  // The operation context is cancelled when the client or caller stops.
@@ -107,18 +111,44 @@ func(r *Residents)run(ctx context.Context,id int64,c *resident){
   gapDone:=make(chan error,1)
   go func(){err:=gaps.Run(life,client.API(),self.ID,updates.AuthOptions{});gapDone<-err;cancelLife()}()
   defer func(){cancelLife();if gapErr:=<-gapDone;gapErr!=nil&&!errors.Is(gapErr,context.Canceled){result=gapErr}}()
-  for{
-   select{
-   case <-life.Done():return life.Err()
-   case req:=<-c.requests:
-    op,cancel:=context.WithCancel(req.ctx)
-    stop:=context.AfterFunc(life,cancel)
-    err:=r.service.checkBackoff(op,id)
-    if err==nil{err=req.fn(op,client);err=r.service.recordBackoff(id,err)}
-    stop();cancel()
-    req.result<-err
+  // Stop admission and cancel sibling downloads when an account-wide
+  // backoff is published. Do not let the client exit until writers stop.
+  requestLife,stopRequests:=context.WithCancelCause(life)
+  defer stopRequests(nil)
+  var faultMu sync.Mutex
+  return serveRequests(requestLife,c.requests,func(ctx context.Context)bool{
+   // After a network circuit opens, the first operation after expiry is
+   // an exclusive recovery probe. Database errors also fail closed.
+   var healthy bool
+   err:=r.service.Pool.QueryRow(ctx,"SELECT network_wait_until='-infinity'::timestamptz AND flood_wait_until<=now() AND NOT auth_required FROM telegram_accounts WHERE id=$1 AND enabled",id).Scan(&healthy)
+   return err==nil&&healthy
+  },func(req request)error{
+   op,cancel:=context.WithCancel(req.ctx)
+   stop:=context.AfterFunc(requestLife,cancel)
+   defer func(){stop();cancel()}()
+   if err:=req.ctx.Err();err!=nil{return err}
+   if err:=requestLife.Err();err!=nil{return context.Cause(requestLife)}
+   err:=r.service.checkBackoff(op,id)
+   if err==nil{
+    err=req.fn(op,client)
+    faultMu.Lock()
+    defer faultMu.Unlock()
+    if req.ctx.Err()==nil&&requestLife.Err()!=nil&&errors.Is(err,context.Canceled){
+     return context.Cause(requestLife)
+    }
+    if err==nil&&requestLife.Err()!=nil{return nil}
+    raw:=err
+    err=r.service.recordBackoff(id,err)
+    // A failure to persist a shared fault must not permit further RPCs.
+    if sharedNetworkFailure(raw)&&!errors.Is(err,raw){
+     stopRequests(err)
+    }
+    if authorizationLost(raw)&&err!=nil{stopRequests(err)}
    }
-  }
+   var backoff *BackoffError
+   if errors.As(err,&backoff){stopRequests(err)}
+   return err
+  })
  })
  _=err // Reconcile retries; never log potentially secret-bearing RPC errors.
 }
