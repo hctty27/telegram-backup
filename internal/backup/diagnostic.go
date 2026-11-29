@@ -30,6 +30,7 @@ func transferDiagnostic(err error) string {
 	}
 	var backoff *tgservice.BackoffError
 	if errors.As(err, &backoff) {
+		if backoff.Auth { return "TELEGRAM_AUTH: reauthorization required" }
 		if backoff.Network { return fmt.Sprintf("TELEGRAM_NETWORK: wait %s", backoff.Wait) }
 		return fmt.Sprintf("TELEGRAM_RATE_LIMIT: wait %s", backoff.Wait)
 	}
