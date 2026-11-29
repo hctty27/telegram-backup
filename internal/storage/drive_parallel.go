@@ -9,6 +9,7 @@ import (
  "unicode/utf8"
 
  "github.com/jackc/pgx/v5"
+ "github.com/hctty27/telegram-backup/internal/monitor"
 )
 
 // Path gate protects an entire preflight/create/verify operation. Prefix
@@ -83,7 +84,7 @@ func(m *Managed)resolveDriveFolder(ctx context.Context,d *driveHTTP,remote int64
  return id,nil
 }
 
-type driveTarget struct{parent,name,id string;existing *driveObject}
+type driveTarget struct{remote int64;parent,name,id string;existing *driveObject}
 func(m *Managed)prepareDriveTarget(ctx context.Context,d *driveHTTP,p preparedUpload)(driveTarget,error){
  var target driveTarget
  remote,root,err:=m.nativeRoot(ctx,p.remote);if err!=nil{return target,err}
@@ -97,6 +98,7 @@ func(m *Managed)prepareDriveTarget(ctx context.Context,d *driveHTTP,p preparedUp
  for _,name:=range components[:len(components)-1]{
   parent,err=m.resolveDriveFolder(ctx,d,remote,parent,name);if err!=nil{return target,err}
  }
+ target.remote=remote
  target.parent=parent
  target.name=path.Base(p.key)
  target.id,err=m.driveIntent(ctx,remote,parent,target.name,"file");if err!=nil{return target,err}
@@ -121,17 +123,28 @@ func(m *Managed)prepareDriveTarget(ctx context.Context,d *driveHTTP,p preparedUp
 }
 func(m *Managed)uploadDriveParallel(ctx context.Context,p preparedUpload)(Verified,error){
  if !utf8.ValidString(p.key){return Verified{},errors.New("invalid UTF-8 Drive destination")}
+ monitor.SetPhase(ctx,monitor.WaitingStorage)
  release,err:=m.drivePaths.lock(ctx,p.remote,p.key);if err!=nil{return Verified{},err};defer release()
+ monitor.SetPhase(ctx,monitor.CheckingRemote)
  d:=m.newManagedDrive(p.remote)
  target,err:=m.prepareDriveTarget(ctx,d,p);if err!=nil{return Verified{},err}
  if target.existing!=nil{
-  return d.verify(ctx,*target.existing,target.parent,target.name,p)
+  monitor.SetPhase(ctx,monitor.Verifying)
+  v,err:=d.verify(ctx,*target.existing,target.parent,target.name,p)
+  if err!=nil{return Verified{},err}
+  if target.id!=""{if err=m.clearDriveSession(ctx,target.remote,target.id);err!=nil{return Verified{},err}}
+  return v,nil
  }
  // Each file has an independent upload session. Shared credential and
  // fault state is consulted before every HTTP request.
- f,err:=d.upload(ctx,target.id,target.parent,target.name,p);if err!=nil{return Verified{},err}
+ store:=&managedDriveSession{m:m,remote:target.remote,id:target.id,prepared:p}
+ f,err:=d.uploadResumable(ctx,target.id,target.parent,target.name,p,store);if err!=nil{return Verified{},err}
  if f.ID!=target.id{return Verified{},errors.New("Drive upload returned unexpected object")}
+ monitor.SetPhase(ctx,monitor.Verifying)
  matches,err:=d.find(ctx,target.parent,target.name);if err!=nil{return Verified{},err}
  if len(matches)!=1||matches[0].ID!=target.id{return Verified{},errors.New("uploaded Drive object is not uniquely visible")}
- return d.verify(ctx,matches[0],target.parent,target.name,p)
+ v,err:=d.verify(ctx,matches[0],target.parent,target.name,p)
+ if err!=nil{return Verified{},err}
+ if err=m.clearDriveSession(ctx,target.remote,target.id);err!=nil{return Verified{},err}
+ return v,nil
 }
