@@ -59,6 +59,8 @@ type Managed struct{
  TempRoot string
  mu sync.Mutex
  gates map[string]chan struct{}
+ drivePaths drivePathGate
+ ParallelDrive bool
 }
 func(m *Managed)lock(ctx context.Context,name string)(func(),error){
  m.mu.Lock()
@@ -121,7 +123,7 @@ func(m *Managed)withRemote(ctx context.Context,name string,fn func(*Rclone)error
   if cooldownCode!=""&&(provider.Code==RateLimited||provider.Code==NetworkFailure){cooldownLevel=min(5,cooldownLevel+1)}else{cooldownLevel=0}
   if wait:=recoveryDelay(provider.Code,cooldownLevel);wait>0&&(provider.Code!=NetworkFailure||networkFailures>=3){
    save,cancel:=context.WithTimeout(context.Background(),5*time.Second)
-   tag,dbErr:=m.Pool.Exec(save,"UPDATE storage_remotes SET cooldown_until=greatest(cooldown_until,now()+make_interval(secs=>$2)),cooldown_code=$3,network_failures=$4,cooldown_level=$5 WHERE name=$1",name,wait.Seconds(),string(provider.Code),networkFailures,cooldownLevel)
+   tag,dbErr:=m.Pool.Exec(save,"UPDATE storage_remotes SET cooldown_until=greatest(cooldown_until,now()+make_interval(secs=>$2)),cooldown_code=$3,network_failures=$4,cooldown_level=$5,drive_fault_generation=drive_fault_generation+1 WHERE name=$1",name,wait.Seconds(),string(provider.Code),networkFailures,cooldownLevel)
    cancel()
    if dbErr!=nil||tag.RowsAffected()!=1{return errors.New("could not persist storage cooldown")}
    opErr=&BackoffError{Code:provider.Code,Wait:wait}
@@ -168,6 +170,7 @@ func(m *Managed)UploadVerified(ctx context.Context,source,name,key string)(v Ver
  // remote gate for all provider I/O and OAuth writeback until the shared
  // credential owner and destination-level coordination are implemented.
  p,err:=prepareUpload(ctx,source,name,key);if err!=nil{return v,err}
+ if m.ParallelDrive{return m.uploadDriveParallel(ctx,p)}
  err=m.withRemote(ctx,name,func(r *Rclone)error{var e error;v,e=r.uploadPrepared(ctx,p);return e})
  return v,err
 }
