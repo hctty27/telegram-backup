@@ -99,13 +99,7 @@ func run()error{
    q,err:=disk.New(quotaBytes,reserveBytes,func()(disk.Usage,error){return disk.MeasureDirectory(stage)});if err!=nil{return err}
    service:=telegram.New(pool,box)
    login:=telegram.NewLoginManager(ctx,service)
-   parallelDrive,err:=parallelDriveSetting();if err!=nil{return err}
-   if !parallelDrive{
-    var nativeIntents bool
-    if err=pool.QueryRow(ctx,"SELECT EXISTS(SELECT 1 FROM drive_object_intents)").Scan(&nativeIntents);err!=nil{return err}
-    if nativeIntents{slog.Error("native Drive intents exist; do not disable parallel Drive before reconciling them");return errors.New("parallel Drive required by persisted intents")}
-   }
-   cloud:=&storage.Managed{Pool:pool,Box:box,ParallelDrive:parallelDrive}
+   cloud:=&storage.Managed{Pool:pool,Box:box}
    engine:=&backup.Engine{Pool:pool,Telegram:service,Cloud:cloud,Quota:q,Progress:monitor.New(),Root:stage,MaxFile:quotaBytes}
    limits,err:=workerLimits();if err!=nil{return err}
    jobs,err:=queue.NewWithLimits(pool,engine.Handlers(),limits);if err!=nil{return err};engine.Jobs=jobs
@@ -185,10 +179,3 @@ func workerLimits()(queue.WorkerLimits,error){
  return limits,limits.Validate()
 }
 
-func parallelDriveSetting()(bool,error){
- switch os.Getenv("TGB_DRIVE_PARALLEL_UPLOADS"){
- case "","false":return false,nil
- case "true":return true,nil
- default:return false,errors.New("TGB_DRIVE_PARALLEL_UPLOADS must be true or false")
- }
-}
