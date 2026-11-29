@@ -11,6 +11,7 @@ import(
 
  "github.com/go-chi/chi/v5"
  "github.com/hctty27/telegram-backup/internal/backup"
+ "github.com/hctty27/telegram-backup/internal/monitor"
  "github.com/hctty27/telegram-backup/internal/queue"
  "github.com/hctty27/telegram-backup/internal/storage"
  "github.com/hctty27/telegram-backup/internal/telegram"
@@ -49,6 +50,7 @@ func(a *Actions)Routes(r chi.Router){
   reply(w,map[string]any{"workers_enabled":true,"cache_bytes":a.CacheBytes,"reserve_bytes":a.ReserveBytes,
    "download_workers":limits.Download,"upload_workers":limits.Upload,"scan_workers":queue.SyncWorkers,"cleanup_workers":queue.CleanupWorkers,
    "scheduler_interval_seconds":int(backup.SchedulerInterval/time.Second),"max_attempts":queue.MaxAttempts,
+   "download_idle_seconds":int(monitor.DownloadIdleTimeout/time.Second),"upload_idle_seconds":int(monitor.UploadIdleTimeout/time.Second),"chat_delayed_download_limit":backup.ChatDelayedDownloadLimit,
    "history_high_water":backup.HistoryHighWater,"history_low_water":backup.HistoryLowWater,"download_window":settings.DownloadWindow,"chat_download_window":settings.ChatDownloadWindow,"history_priority_age_seconds":settings.HistoryPriorityAgeSeconds,"cleanup_verified_only":true})
  })
  r.Put("/settings/admission",func(w http.ResponseWriter,r *http.Request){
