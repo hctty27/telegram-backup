@@ -85,4 +85,31 @@ func TestPolicyMigrationRoundTrip(t *testing.T) {
  check(false)
  if err=goose.UpToContext(ctx,db,dir,12);err!=nil{t.Fatal(err)}
  check(true)
+ // Exercise upgrades from the last schema before the new recovery fields,
+ // including preservation of existing media and history checkpoints.
+ if err=goose.UpToContext(ctx,db,dir,19);err!=nil{t.Fatal(err)}
+ previous,err:=goose.GetDBVersionContext(ctx,db);if err!=nil{t.Fatal(err)}
+ var message,media int64
+ if err=db.QueryRowContext(ctx,"INSERT INTO messages(chat_id,telegram_message_id,sent_at) VALUES($1,99,now()) RETURNING id",fixtures[7].chat).Scan(&message);err!=nil{t.Fatal(err)}
+ if err=db.QueryRowContext(ctx,"INSERT INTO media_files(message_id,attachment_key,filename,expected_bytes) VALUES($1,'document:upgrade','fixture.bin',3) RETURNING id",message).Scan(&media);err!=nil{t.Fatal(err)}
+ checkRecovery:=func(){
+  t.Helper()
+  check(true)
+  var auth,ready bool
+  var failures,level,storageLevel int
+  if err=db.QueryRowContext(ctx,"SELECT auth_required,network_wait_until<=now(),network_failures,network_backoff_level FROM telegram_accounts WHERE id=$1",account).Scan(&auth,&ready,&failures,&level);err!=nil||auth||!ready||failures!=0||level!=0{t.Fatalf("account recovery defaults: %v %v %d %d %v",auth,ready,failures,level,err)}
+  if err=db.QueryRowContext(ctx,"SELECT cooldown_until<=now() AND cooldown_code='',cooldown_level FROM storage_remotes WHERE id=$1",remote).Scan(&ready,&storageLevel);err!=nil||!ready||storageLevel!=0{t.Fatalf("remote defaults: %v %d %v",ready,storageLevel,err)}
+  var generation,scanned int64
+  if err=db.QueryRowContext(ctx,"SELECT scan_generation,history_scanned_messages FROM sync_checkpoints WHERE chat_id=$1",fixtures[7].chat).Scan(&generation,&scanned);err!=nil||generation!=0||scanned!=0{t.Fatalf("scan defaults: %d %d %v",generation,scanned,err)}
+  var filename string
+  if err=db.QueryRowContext(ctx,"SELECT filename FROM media_files WHERE id=$1",media).Scan(&filename);err!=nil||filename!="fixture.bin"{t.Fatalf("media lost: %q %v",filename,err)}
+ }
+ if err=goose.UpToContext(ctx,db,dir,25);err!=nil{t.Fatal(err)}
+ checkRecovery()
+ if _,err=db.ExecContext(ctx,"INSERT INTO transfer_error_history(media_id,stage,diagnostic) VALUES($1,'download','TIMEOUT')",media);err!=nil{t.Fatal(err)}
+ if _,err=db.ExecContext(ctx,"UPDATE telegram_accounts SET network_backoff_level=6 WHERE id=$1",account);err==nil{t.Fatal("invalid recovery level accepted")}
+ if err=goose.DownToContext(ctx,db,dir,previous);err!=nil{t.Fatal(err)}
+ check(true)
+ if err=goose.UpToContext(ctx,db,dir,25);err!=nil{t.Fatal(err)}
+ checkRecovery()
 }
