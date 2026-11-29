@@ -10,6 +10,7 @@ import (
  "github.com/gotd/td/telegram/query/messages"
  "github.com/gotd/td/telegram/updates"
  "github.com/gotd/td/tg"
+ "github.com/gotd/td/tgerr"
 )
 
 type LiveEvent struct {
@@ -140,11 +141,12 @@ func(r *Residents)run(ctx context.Context,id int64,c *resident){
     raw:=err
     err=r.service.recordBackoff(id,err)
     // A failure to persist a shared fault must not permit further RPCs.
-    if sharedNetworkFailure(raw)&&!errors.Is(err,raw){
+    _,flood:=tgerr.AsFloodWait(raw)
+    if (sharedNetworkFailure(raw)||flood||tgerr.Is(raw,"FLOOD_PREMIUM_WAIT")||authorizationLost(raw))&&err!=nil&&!errors.Is(err,raw){
      stopRequests(err)
     }
-    if authorizationLost(raw)&&err!=nil{stopRequests(err)}
    }
+   if req.ctx.Err()==nil&&requestLife.Err()!=nil&&errors.Is(err,context.Canceled){return context.Cause(requestLife)}
    var backoff *BackoffError
    if errors.As(err,&backoff){stopRequests(err)}
    return err
