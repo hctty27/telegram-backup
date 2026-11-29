@@ -143,6 +143,13 @@ func(s *Service)Authorized(ctx context.Context,id int64,fn func(context.Context,
   return fn(ctx,c)
  })
 }
+// authorizedConcurrent permits audited independent RPC operations (media
+// fetch, history pagination and chat import) to share a resident client.
+// Login and arbitrary Authorized callbacks retain exclusive ownership.
+func(s *Service)authorizedConcurrent(ctx context.Context,id int64,fn func(context.Context,*gotd.Client)error)error{
+ if s.Residents!=nil{return s.Residents.do(ctx,id,true,fn)}
+ return s.Authorized(ctx,id,fn)
+}
 func Peer(kind string,id,hash int64)(tg.InputPeerClass,error){
  switch kind{
  case "self":return &tg.InputPeerSelf{},nil
