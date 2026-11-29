@@ -63,16 +63,23 @@ func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional
  ELSE '旧策略部分启用' END`))
   r.Get("/tasks",mediaPageQuery(pool,`SELECT f.id::text,f.filename,CASE WHEN f.cancelled_at IS NOT NULL AND EXISTS(SELECT 1 FROM river_job cj WHERE cj.state IN ('available','pending','running','retryable','scheduled') AND ((cj.kind='media_download' AND cj.args->>'media_id'=f.id::text) OR (cj.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas cp WHERE cp.media_id=f.id AND cp.id::text=cj.args->>'replica_id')))) THEN 'cancel_requested' WHEN f.cancelled_at IS NOT NULL THEN 'cancelled'
    WHEN f.state NOT IN ('blocked','completed') AND f.download_enqueued AND NOT coalesce(j.state IN ('available','pending','running','retryable','scheduled'),false) THEN 'failed'
+   WHEN f.state IN ('blocked','completed') THEN f.state
+   WHEN j.state='running' THEN CASE j.kind WHEN 'media_download' THEN 'downloading' WHEN 'media_upload' THEN 'uploading' ELSE 'cleanup_pending' END
+   WHEN j.state='retryable' OR (j.state='scheduled' AND j.attempted_at IS NOT NULL) THEN 'retry_wait'
+   WHEN j.state IN ('available','pending','scheduled') THEN CASE j.kind WHEN 'media_download' THEN 'waiting_download' WHEN 'media_upload' THEN 'waiting_upload' ELSE 'cleanup_pending' END
    ELSE f.state END AS state,f.expected_bytes,f.updated_at,
    CASE WHEN f.cancelled_at IS NULL AND f.state NOT IN ('blocked','completed') AND f.download_enqueued AND NOT coalesce(j.state IN ('available','pending','running','retryable','scheduled'),false)
-    THEN coalesce(f.last_error,'task inactive; retry required') ELSE f.last_error END AS last_error,c.title AS chat_title,
+    THEN coalesce(nullif(f.last_error,''),CASE WHEN j.state='discarded' THEN '旧版本未记录具体失败原因' ELSE 'task inactive; retry required' END)
+    WHEN j.state='retryable' OR (j.state='scheduled' AND j.attempted_at IS NOT NULL) THEN coalesce(nullif(f.last_error,''), '等待队列重试或延迟执行；未记录具体原因')
+    ELSE f.last_error END AS last_error,c.title AS chat_title,
    (f.state NOT IN ('blocked','completed') AND (f.cancelled_at IS NOT NULL OR f.download_enqueued) AND NOT coalesce(j.state IN ('available','pending','running','retryable','scheduled'),false)) AS can_retry,
    (f.cancelled_at IS NOT NULL AND f.local_path IS NULL AND f.state IN ('discovered','downloading','retry_wait')) AS can_discard_partial,
-   j.state::text AS queue_state,j.attempt,j.max_attempts FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id
-   LEFT JOIN LATERAL(SELECT rj.state,rj.attempt,rj.max_attempts FROM river_job rj
+   j.state::text AS queue_state,j.attempt,j.max_attempts,j.kind AS task_stage,j.attempted_at AS last_attempt_at,
+   CASE WHEN j.state IN ('retryable','scheduled') THEN j.scheduled_at END AS next_retry_at FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id
+   LEFT JOIN LATERAL(SELECT rj.state,rj.attempt,rj.max_attempts,rj.kind,rj.attempted_at,rj.scheduled_at FROM river_job rj
    WHERE (rj.kind IN ('media_download','media_cleanup') AND rj.args->>'media_id'=f.id::text)
    OR (rj.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=f.id AND p.id::text=rj.args->>'replica_id'))
-   ORDER BY (rj.state IN ('available','pending','running','retryable','scheduled')) DESC,rj.id DESC LIMIT 1) j ON true WHERE f.state<>'completed'`))
+   ORDER BY (rj.state IN ('available','pending','running','retryable','scheduled')) DESC,(rj.state='running') DESC,rj.id DESC LIMIT 1) j ON true WHERE f.state<>'completed'`))
   r.Get("/archive",mediaPageQuery(pool,`SELECT f.id::text,f.filename,f.state,f.expected_bytes,f.updated_at,c.title AS chat_title FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE f.state='completed'`))
   for _,register:=range additional{register(r)}
   r.Get("/storage",recordPageQuery(pool,`SELECT id::text,name,kind,enabled FROM storage_remotes`,"name","enabled::text"))
