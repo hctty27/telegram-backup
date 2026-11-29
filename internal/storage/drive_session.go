@@ -14,7 +14,7 @@ type managedDriveSession struct{
  prepared preparedUpload
 }
 func(s *managedDriveSession)purpose()string{
- return fmt.Sprintf("drive-upload-session:%d:%s:v1",s.remote,s.id)
+ return fmt.Sprintf("drive-upload-session:%d:%s:%d:%s:v1",s.remote,s.id,s.prepared.bytes,s.prepared.sha256)
 }
 func(s *managedDriveSession)load(ctx context.Context)(string,error){
  var ciphertext []byte
