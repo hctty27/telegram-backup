@@ -56,6 +56,10 @@ func(e *Engine)Schedule(ctx context.Context)error{
  // Do not hold media locks while acquiring checkpoint locks. Discovery
  // takes the chat/checkpoint locks first; separate transactions avoid
  // an inverted lock order, with durable jobs committed at each boundary.
+ // Bound log retention work; diagnostics must not block regular scheduling.
+ _,_=e.Pool.Exec(ctx,`DELETE FROM transfer_error_history WHERE id IN
+  (SELECT id FROM transfer_error_history WHERE created_at<now()-interval '30 days'
+   ORDER BY created_at,id LIMIT 1000)`)
  if err:=e.admitDownloads(ctx);err!=nil{return err}
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
  if _,err=tx.Exec(ctx,`INSERT INTO sync_checkpoints(chat_id)
