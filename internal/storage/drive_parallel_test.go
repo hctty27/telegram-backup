@@ -1,0 +1,151 @@
+package storage
+
+import (
+ "bytes"
+ "context"
+ "encoding/json"
+ "errors"
+ "fmt"
+ "io"
+ "net/http"
+ "os"
+ "path/filepath"
+ "strings"
+ "sync"
+ "testing"
+ "time"
+)
+
+type driveRoundTripper func(*http.Request)(*http.Response,error)
+func(f driveRoundTripper)RoundTrip(r *http.Request)(*http.Response,error){return f(r)}
+func driveResponse(status int,header http.Header,body string)*http.Response{
+ if header==nil{header=make(http.Header)}
+ return &http.Response{StatusCode:status,Header:header,Body:io.NopCloser(strings.NewReader(body))}
+}
+func TestDriveParallelTransferHTTP(t *testing.T){
+ ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second);defer cancel()
+ entered:=make(chan string,2)
+ release:=make(chan struct{})
+ var mu sync.Mutex
+ var ranges []string
+ transport:=driveRoundTripper(func(r *http.Request)(*http.Response,error){
+  if r.Header.Get("Authorization")!="Bearer access"{return nil,errors.New("missing token")}
+  if r.Method=="POST"{
+   var v struct{ID string}
+   if err:=json.NewDecoder(r.Body).Decode(&v);err!=nil{return nil,err}
+   return driveResponse(200,http.Header{"Location":{"https://www.googleapis.com/upload/drive/v3/files?upload_id="+v.ID}},""),nil
+  }
+  id:=r.URL.Query().Get("upload_id")
+  if r.Method!="PUT"||id==""{return nil,errors.New("unexpected request")}
+  mu.Lock();ranges=append(ranges,r.Header.Get("Content-Range"));mu.Unlock()
+  if _,err:=io.Copy(io.Discard,r.Body);err!=nil{return nil,err}
+  entered<-id
+  select{case <-release:case <-r.Context().Done():return nil,r.Context().Err()}
+  return driveResponse(200,nil,fmt.Sprintf("{\"id\":%q}",id)),nil
+ })
+ root:=t.TempDir()
+ var ps []preparedUpload
+ for i:=0;i<2;i++{
+  file:=filepath.Join(root,fmt.Sprintf("%d.bin",i))
+  if err:=os.WriteFile(file,[]byte("abc"),0600);err!=nil{t.Fatal(err)}
+  p,err:=prepareUpload(ctx,file,"drive",filepath.Base(file));if err!=nil{t.Fatal(err)}
+  ps=append(ps,p)
+ }
+ done:=make(chan error,2)
+ for i,p:=range ps{
+  go func(i int,p preparedUpload){
+   d:=newDriveHTTP(func(context.Context)(string,error){return "access",nil},nil)
+   d.client.Transport=transport
+   id:=fmt.Sprintf("file-%d",i)
+   obj,err:=d.upload(ctx,id,"parent",filepath.Base(p.key),p)
+   if err==nil&&obj.ID!=id{err=errors.New("unexpected object")}
+   done<-err
+  }(i,p)
+ }
+ seen:=map[string]bool{}
+ for i:=0;i<2;i++{select{case id:=<-entered:seen[id]=true;case <-ctx.Done():t.Fatal("two file uploads did not overlap")}}
+ close(release)
+ if len(seen)!=2{t.Fatal("expected two independently active uploads")}
+ for i:=0;i<2;i++{select{case err:=<-done:if err!=nil{t.Fatal(err)};case <-ctx.Done():t.Fatal(ctx.Err())}}
+ for _,v:=range ranges{if v!="bytes 0-2/3"{t.Fatalf("unexpected range %q",v)}}
+}
+func TestDriveChunkAcknowledgementAndEndpoint(t *testing.T){
+ for _,c:=range []struct{raw string;offset,end,want int64;ok bool}{
+  {"bytes=0-8388607",0,8388608,8388608,true},
+  {"bytes=0-1",0,3,2,true},
+  {"bytes=0-0",1,3,0,false},
+  {"bytes=0-3",0,3,0,false},
+  {"",0,3,0,false},
+ }{
+  n,err:=parseDriveRange(c.raw,c.offset,c.end)
+  if (err==nil)!=c.ok||(c.ok&&n!=c.want){t.Fatalf("%+v: %d %v",c,n,err)}
+ }
+ for _,u:=range []string{"http://www.googleapis.com/upload/drive/v3/files?upload_id=x","https://www.googleapis.com.evil.test/upload/drive/v3/files?upload_id=x","https://www.googleapis.com/other?upload_id=x","https://user@www.googleapis.com/upload/drive/v3/files?upload_id=x","https://www.googleapis.com/upload/drive/v3/files"}{
+  if safeDriveURL(u,true){t.Fatalf("unsafe session accepted")}
+ }
+ if !safeDriveURL("https://www.googleapis.com/upload/drive/v3/files?upload_id=private",true)||validDriveID(".."){t.Fatal("invalid endpoint or id validation")}
+}
+func TestDrivePartialAcknowledgement(t *testing.T){
+ ctx:=context.Background()
+ file:=filepath.Join(t.TempDir(),"media.bin")
+ data:=bytes.Repeat([]byte("a"),int(driveChunkSize)+1)
+ if err:=os.WriteFile(file,data,0600);err!=nil{t.Fatal(err)}
+ p,err:=prepareUpload(ctx,file,"drive","media.bin");if err!=nil{t.Fatal(err)}
+ var calls int
+ d:=newDriveHTTP(func(context.Context)(string,error){return "access",nil},nil)
+ d.client.Transport=driveRoundTripper(func(r *http.Request)(*http.Response,error){
+  if r.Method=="POST"{return driveResponse(200,http.Header{"Location":{"https://www.googleapis.com/upload/drive/v3/files?upload_id=private"}},""),nil}
+  calls++
+  body,err:=io.ReadAll(r.Body);if err!=nil{return nil,err}
+  if calls==1{
+   if len(body)!=int(driveChunkSize)||r.Header.Get("Content-Range")!=fmt.Sprintf("bytes 0-%d/%d",driveChunkSize-1,len(data)){return nil,errors.New("bad first chunk")}
+   return driveResponse(308,http.Header{"Range":{fmt.Sprintf("bytes=0-%d",driveChunkSize-1)}},""),nil
+  }
+  if len(body)!=1||r.Header.Get("Content-Range")!=fmt.Sprintf("bytes %d-%d/%d",driveChunkSize,driveChunkSize,len(data)){return nil,errors.New("bad last chunk")}
+  return driveResponse(200,nil,"{\"id\":\"file-id\"}"),nil
+ })
+ if obj,err:=d.upload(ctx,"file-id","parent","media.bin",p);err!=nil||obj.ID!="file-id"||calls!=2{t.Fatalf("upload: %+v %v calls=%d",obj,err,calls)}
+}
+func TestDrivePathGateIndependentAndConflict(t *testing.T){
+ var g drivePathGate
+ first,err:=g.lock(context.Background(),"drive","dir/a");if err!=nil{t.Fatal(err)}
+ defer first()
+ second,err:=g.lock(context.Background(),"drive","dir/b");if err!=nil{t.Fatal(err)}
+ defer second()
+ for _,key:=range []string{"dir/a","dir","dir/a/child"}{
+  ctx,cancel:=context.WithTimeout(context.Background(),20*time.Millisecond)
+  release,err:=g.lock(ctx,"drive",key);cancel()
+  if err==nil{release();t.Fatalf("conflicting path acquired: %s",key)}
+ }
+ first();second()
+ if len(g.active)!=0{t.Fatal("path locks not removed")}
+}
+func TestDriveTokenRefreshAndFaultClassification(t *testing.T){
+ cfg:=testDrive();raw,err:=driveINI(cfg);if err!=nil{t.Fatal(err)}
+ c,err:=parseDriveCredentials(cfg.Name,raw);if err!=nil{t.Fatal(err)}
+ now:=time.Now()
+ client:=&http.Client{Transport:driveRoundTripper(func(r *http.Request)(*http.Response,error){
+  if r.URL.String()!="https://oauth2.googleapis.com/token"||r.Method!="POST"{return nil,errors.New("unexpected token request")}
+  if err:=r.ParseForm();err!=nil{return nil,err}
+  if r.Form.Get("refresh_token")!="test-refresh"||r.Form.Get("grant_type")!="refresh_token"{return nil,errors.New("unexpected refresh form")}
+  return driveResponse(200,nil,"{\"access_token\":\"new-access\",\"refresh_token\":\"new-refresh\",\"token_type\":\"Bearer\",\"expires_in\":3600}"),nil
+ })}
+ refreshed,err:=refreshDriveToken(context.Background(),client,c,now);if err!=nil{t.Fatal(err)}
+ if refreshed.token.Access!="new-access"||refreshed.token.Refresh!="new-refresh"||!refreshed.fresh(now){t.Fatal("refresh not retained")}
+ encoded,err:=refreshed.encode();if err!=nil{t.Fatal(err)}
+ round,err:=parseDriveCredentials(cfg.Name,encoded);if err!=nil||round.token.Refresh!="new-refresh"{t.Fatal("refresh token lost on writeback")}
+ for _,v:=range []struct{status int;body string;code FaultCode}{
+  {429,"secret",RateLimited},{401,"secret",Authorization},{503,"secret",NetworkFailure},{403,"{\"error\":{\"errors\":[{\"reason\":\"storageQuotaExceeded\"}]}}",QuotaExceeded},
+ }{
+  err:=driveHTTPFault(v.status,[]byte(v.body));var provider *ProviderError
+  if !errors.As(err,&provider)||provider.Code!=v.code||strings.Contains(err.Error(),"secret"){t.Fatalf("unexpected provider result: %v",err)}
+ }
+}
+func TestDriveVerificationRejectsDifferentObject(t *testing.T){
+ p:=preparedUpload{bytes:3,sha256:"sha",md5:"md5"}
+ f:=driveObject{ID:"file-id",Name:"a",Size:"3",SHA256:"sha",Parents:[]string{"parent"}}
+ if _,err:=verifyDriveObject(f,"parent","a",p);err!=nil{t.Fatal(err)}
+ for _,change:=range []func(*driveObject){func(v *driveObject){v.SHA256="wrong"},func(v *driveObject){v.Size="4"},func(v *driveObject){v.Parents=[]string{"other"}},func(v *driveObject){v.Trashed=true}}{
+  v:=f;change(&v);if _,err:=verifyDriveObject(v,"parent","a",p);err==nil{t.Fatal("invalid remote verified")}
+ }
+}
