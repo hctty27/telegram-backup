@@ -104,6 +104,13 @@ func (e *Engine) recordTransferFailure(ctx context.Context, media int64, stage s
 			WHERE id=$1 AND cancelled_at IS NULL AND state NOT IN ('completed','cleanup_pending','blocked')`,
 			media, safe.Error(), stage)
 		if dbErr != nil {
+			// A failed diagnostic write must not turn a known cooldown into
+			// an ordinary failed attempt. The Telegram service owns the
+			// persisted account deadline independently of this record.
+			var backoff *tgservice.BackoffError
+			if errors.As(err, &backoff) {
+				return river.JobSnooze(backoff.Wait)
+			}
 			return diagnosticError{message: safe.Error() + "; could not persist diagnostic", cause: err}
 		}
 	}
