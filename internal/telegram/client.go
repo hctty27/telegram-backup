@@ -143,6 +143,12 @@ func(s *Service)Authorized(ctx context.Context,id int64,fn func(context.Context,
   return fn(ctx,c)
  })
 }
+// authorizedDownload permits only media fetches to share the resident client.
+// The non-resident fallback retains exclusive session ownership.
+func(s *Service)authorizedDownload(ctx context.Context,id int64,fn func(context.Context,*gotd.Client)error)error{
+ if s.Residents!=nil{return s.Residents.do(ctx,id,true,fn)}
+ return s.Authorized(ctx,id,fn)
+}
 func Peer(kind string,id,hash int64)(tg.InputPeerClass,error){
  switch kind{
  case "self":return &tg.InputPeerSelf{},nil

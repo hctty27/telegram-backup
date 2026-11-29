@@ -184,7 +184,7 @@ func(i fileRPCInvoker)Invoke(ctx context.Context,input bin.Encoder,output bin.De
 // Fetch resolves a fresh Telegram file reference for every attempt, rather
 // than persisting an expiring reference. Verify the media identity and size.
 func(s *Service)Fetch(ctx context.Context,account int64,peer tg.InputPeerClass,msgID int,key string,expected,offset int64,w io.Writer)error{
- return s.Authorized(ctx,account,func(ctx context.Context,c *gotd.Client)error{
+ return s.authorizedDownload(ctx,account,func(ctx context.Context,c *gotd.Client)error{
   list,err:=query.Messages(c.API()).GetMessagesWithEntities(ctx,peer,msgID);if err!=nil{return withFetchPhase("message_lookup",err)}
   for _,e:=range list{
    m,loc,ok:=resolveMedia(e,key);if !ok||m.MessageID!=msgID||m.Key!=key||m.Size!=expected||!samePeer(peer,e.Peer){continue}
