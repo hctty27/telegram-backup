@@ -1,0 +1,50 @@
+name: Opt-in recovery integration
+on:
+  pull_request:
+    types: [labeled]
+permissions:
+  contents: read
+jobs:
+  recovery-integration:
+    if: github.event.label.name == 'test-recovery-integration' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-only-password
+          POSTGRES_DB: telegram_backup_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      TGB_DATABASE_URL: postgres://postgres:ci-only-password@127.0.0.1:5432/telegram_backup_test?sslmode=disable
+      TGB_INTEGRATION_DATABASE_URL: postgres://postgres:ci-only-password@127.0.0.1:5432/telegram_backup_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build frontend
+        working-directory: web
+        run: npm ci --no-audit --no-fund && npm run build
+      - name: Compile and vet
+        run: go build ./... && go vet ./...
+      - name: Fresh schema and repeat migration
+        run: go run ./cmd/migrate && go run ./cmd/migrate
+      - name: Migration round trip
+        run: go test -race ./cmd/migrate -run '^TestPolicyMigrationRoundTrip$' -count=1 -v
+      - name: Recovery unit and database integration tests
+        run: go test -race ./internal/backup ./internal/api ./internal/monitor ./internal/telegram ./internal/storage ./internal/transfer -count=1 -v

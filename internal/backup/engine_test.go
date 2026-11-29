@@ -2,6 +2,7 @@ package backup
 
 import(
  "context"
+ "errors"
  "crypto/sha256"
  "encoding/hex"
  "io"
@@ -18,6 +19,7 @@ import(
  "github.com/hctty27/telegram-backup/internal/storage"
  tgservice "github.com/hctty27/telegram-backup/internal/telegram"
  "github.com/jackc/pgx/v5/pgxpool"
+ "github.com/riverqueue/river"
 )
 
 type sourceStub struct{}
@@ -26,6 +28,15 @@ func(sourceStub)ReadPage(_ context.Context,_ int64,_ tg.InputPeerClass,min,befor
  return tgservice.Page{Media:[]tgservice.Media{{MessageID:42,Date:time.Unix(1700000000,0),Key:"document:123",Name:"test.mp4",MIME:"video/mp4",Size:3}},First:42,Last:42,Count:1,Complete:true},nil
 }
 func(sourceStub)Fetch(_ context.Context,_ int64,_ tg.InputPeerClass,_ int,_ string,_ int64,_ int64,w io.Writer)error{_,err:=io.WriteString(w,"abc");return err}
+type rescanRaceSource struct{
+ sourceStub
+ beforeReturn func() error
+}
+func(s rescanRaceSource)ReadPage(ctx context.Context,account int64,peer tg.InputPeerClass,min,before int)(tgservice.Page,error){
+ page,err:=s.sourceStub.ReadPage(ctx,account,peer,min,before)
+ if err==nil{err=s.beforeReturn()}
+ return page,err
+}
 type cloudStub struct{}
 func(cloudStub)TestRemote(context.Context,string)error{return nil}
 func(cloudStub)UploadVerified(_ context.Context,p,_,_ string)(storage.Verified,error){
@@ -72,6 +83,19 @@ func TestDurablePipeline(t *testing.T){
  if err=pool.QueryRow(ctx,"INSERT INTO storage_remotes(name,kind,config_ciphertext,enabled) VALUES($1,'test',decode('','hex'),true) RETURNING id",name).Scan(&remote);err!=nil{t.Fatal(err)}
  if _,err=pool.Exec(ctx,"INSERT INTO backup_policies(chat_id,remote_id,enabled,desired_state) VALUES($1,$2,true,'running')",chat,remote);err!=nil{t.Fatal(err)}
  if err=e.Schedule(ctx);err!=nil{t.Fatal(err)}
+ // Fill durable history backlog, then prove that a scan can defer without
+ // calling the source. The cursor must not move while capacity is exhausted.
+ if _,err=pool.Exec(ctx,`WITH inserted AS (
+  INSERT INTO messages(chat_id,telegram_message_id,sent_at) SELECT $1,n,now() FROM generate_series(1000,1499) n RETURNING id
+ ) INSERT INTO media_files(message_id,attachment_key,filename,expected_bytes)
+ SELECT id,'document:backpressure','fixture.bin',3 FROM inserted`,chat);err!=nil{t.Fatal(err)}
+ e.Telegram=rescanRaceSource{beforeReturn:func()error{t.Fatal("backpressured scan called Telegram");return nil}}
+ if err=e.Sync(ctx,queue.SyncArgs{ChatID:chat});err!=nil{t.Fatal(err)}
+ var held bool;var cursor int64
+ if err=pool.QueryRow(ctx,"SELECT history_backpressured,coalesce(history_before_id,0) FROM sync_checkpoints WHERE chat_id=$1",chat).Scan(&held,&cursor);err!=nil||!held||cursor!=0{t.Fatalf("backpressure: held=%v cursor=%d err=%v",held,cursor,err)}
+ if _,err=pool.Exec(ctx,`DELETE FROM media_files f USING messages m WHERE f.message_id=m.id AND m.chat_id=$1 AND m.telegram_message_id BETWEEN 1000 AND 1499`,chat);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"DELETE FROM messages WHERE chat_id=$1 AND telegram_message_id BETWEEN 1000 AND 1499",chat);err!=nil{t.Fatal(err)}
+ e.Telegram=sourceStub{}
  event:=tgservice.LiveEvent{AccountID:account,PeerKind:"chat",PeerID:100,Media:tgservice.Media{MessageID:42,Date:time.Unix(1700000000,0),Key:"document:123",Name:"test.mp4",MIME:"video/mp4",Size:3}}
  if err=e.IngestLive(ctx,event);err!=nil{t.Fatal(err)}
  if err=e.IngestLive(ctx,event);err!=nil{t.Fatal(err)}
@@ -84,15 +108,36 @@ func TestDurablePipeline(t *testing.T){
  var count int
  if err=pool.QueryRow(ctx,"SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=$1",chat).Scan(&count);err!=nil||count!=1{t.Fatalf("media dedup: count=%d err=%v",count,err)}
  if err=pool.QueryRow(ctx,"SELECT f.id,p.id FROM media_files f JOIN messages m ON m.id=f.message_id JOIN media_replicas p ON p.media_id=f.id WHERE m.chat_id=$1",chat).Scan(&media,&replica);err!=nil{t.Fatal(err)}
+ // The committed counter counts traversal, not subsequent incremental polls.
+ var scanned int64
+ if err=pool.QueryRow(ctx,"SELECT history_scanned_messages FROM sync_checkpoints WHERE chat_id=$1",chat).Scan(&scanned);err!=nil||scanned!=1{t.Fatalf("history count=%d: %v",scanned,err)}
+ // Simulate an administrator rescan while an old scan is in flight.
+ // The generation fence also works if cursor values happen to be identical.
+ e.Telegram=rescanRaceSource{beforeReturn:func()error{
+  _,err:=pool.Exec(ctx,"UPDATE sync_checkpoints SET scan_generation=scan_generation+1,incremental_high_water=0,history_before_id=NULL,scan_high_water=0,history_complete=false,history_scanned_messages=0,next_scan_at=now() WHERE chat_id=$1",chat)
+  return err
+ }}
+ if err=e.Sync(ctx,queue.SyncArgs{ChatID:chat});err!=nil{t.Fatal(err)}
+ var complete bool
+ if err=pool.QueryRow(ctx,"SELECT history_complete,history_scanned_messages,incremental_high_water FROM sync_checkpoints WHERE chat_id=$1",chat).Scan(&complete,&scanned,&high);err!=nil||complete||scanned!=0||high!=0{t.Fatalf("stale scan committed: complete=%v count=%d high=%d err=%v",complete,scanned,high,err)}
+ e.Telegram=sourceStub{}
+ if err=e.Sync(ctx,queue.SyncArgs{ChatID:chat});err!=nil{t.Fatal(err)}
+ if err=pool.QueryRow(ctx,"SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=$1",chat).Scan(&count);err!=nil||count!=1{t.Fatalf("rescan duplicated media: %d %v",count,err)}
  // A cancelled discovery remains deduplicated and cannot be admitted or downloaded.
  if _,err=pool.Exec(ctx,"UPDATE media_files SET cancelled_at=now() WHERE id=$1",media);err!=nil{t.Fatal(err)}
  if err=e.IngestLive(ctx,event);err!=nil{t.Fatal(err)}
  if err=e.Schedule(ctx);err!=nil{t.Fatal(err)}
  if err=e.Download(ctx,queue.DownloadArgs{MediaID:media});err==nil{t.Fatal("cancelled worker must return cancellation")}
+ if err=e.recordTransferFailure(ctx,media,"download",context.DeadlineExceeded);err==nil{t.Fatal("diagnostic returned success")}
+ var logged int
+ if err=pool.QueryRow(ctx,"SELECT count(*) FROM transfer_error_history WHERE media_id=$1",media).Scan(&logged);err!=nil||logged!=0{t.Fatalf("cancelled task recorded stale failure: %d %v",logged,err)}
  var cancelledAdmitted bool;var cancelledState string
  if err=pool.QueryRow(ctx,"SELECT download_enqueued,state FROM media_files WHERE id=$1",media).Scan(&cancelledAdmitted,&cancelledState);err!=nil||cancelledAdmitted||cancelledState!="discovered"{t.Fatalf("cancelled discovery advanced: %v %s %v",cancelledAdmitted,cancelledState,err)}
  stats,err:=e.ChatQueueStats(ctx,chat);if err!=nil||stats.Cancelled!=1||stats.WaitingDownload!=0||stats.PendingBytes!=0{t.Fatalf("cancelled stats: %+v %v",stats,err)}
  if _,err=pool.Exec(ctx,"UPDATE media_files SET cancelled_at=NULL WHERE id=$1",media);err!=nil{t.Fatal(err)}
+ if err=e.recordTransferFailure(ctx,media,"download",context.DeadlineExceeded);err==nil{t.Fatal("diagnostic returned success")}
+ var diagnostic string
+ if err=pool.QueryRow(ctx,"SELECT diagnostic FROM transfer_error_history WHERE media_id=$1 AND stage='download' ORDER BY id DESC LIMIT 1",media).Scan(&diagnostic);err!=nil||!strings.Contains(diagnostic,"TIMEOUT"){t.Fatalf("durable failure: %q %v",diagnostic,err)}
  if _,err=pool.Exec(ctx,"UPDATE backup_policies SET download_enabled=false,desired_state='legacy_partial' WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
  if err=e.Schedule(ctx);err!=nil{t.Fatal(err)}
  var admitted bool
@@ -101,6 +146,12 @@ func TestDurablePipeline(t *testing.T){
  if _,err=pool.Exec(ctx,"UPDATE backup_policies SET download_enabled=true,desired_state='running' WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
  if err=e.Schedule(ctx);err!=nil{t.Fatal(err)}
  if err=pool.QueryRow(ctx,"SELECT download_enqueued FROM media_files WHERE id=$1",media).Scan(&admitted);err!=nil||!admitted{t.Fatalf("resume admission: %v %v",admitted,err)}
+ // A source identity mismatch is terminal to automatic retries, not a
+ // user cancellation. The durable stage remains eligible for manual retry.
+ var terminal *river.JobCancelError
+ if failure:=e.recordTransferFailure(ctx,media,"download",tgservice.ErrSourceMediaChanged);!errors.As(failure,&terminal){t.Fatalf("expected terminal source error: %v",failure)}
+ var operatorCancelled bool
+ if err=pool.QueryRow(ctx,"SELECT cancelled_at IS NOT NULL,coalesce(last_error,'') FROM media_files WHERE id=$1",media).Scan(&operatorCancelled,&diagnostic);err!=nil||operatorCancelled||!strings.Contains(diagnostic,"SOURCE_MEDIA_CHANGED"){t.Fatalf("source error state: cancelled=%v error=%s err=%v",operatorCancelled,diagnostic,err)}
  if err=e.Download(ctx,queue.DownloadArgs{MediaID:media});err!=nil{t.Fatal(err)}
  var local,state string
  if err=pool.QueryRow(ctx,"SELECT local_path,state FROM media_files WHERE id=$1",media).Scan(&local,&state);err!=nil||state!="downloaded"{t.Fatalf("staging: %s %v",state,err)}
@@ -118,6 +169,8 @@ func TestDurablePipeline(t *testing.T){
  if err=e.Cleanup(ctx,queue.CleanupArgs{MediaID:media});err!=nil{t.Fatal(err)}
  if _,err=os.Stat(local);!os.IsNotExist(err){t.Fatal("local file not removed after verification")}
  if err=pool.QueryRow(ctx,"SELECT state FROM media_files WHERE id=$1",media).Scan(&state);err!=nil||state!="completed"{t.Fatalf("cleanup: %s %v",state,err)}
+ if err=e.recordTransferFailure(ctx,media,"upload",context.DeadlineExceeded);err==nil{t.Fatal("diagnostic returned success")}
+ if err=pool.QueryRow(ctx,"SELECT count(*) FROM transfer_error_history WHERE media_id=$1",media).Scan(&logged);err!=nil||logged!=2{t.Fatalf("completed task recorded stale failure: %d %v",logged,err)}
  // Discover an album across two transactions and midnight, after labels change.
  album:=event;album.Media.MessageID=43;album.Media.GroupedID=900;album.Media.Date=time.Date(2026,11,28,15,59,59,0,time.UTC)
  if err=e.IngestLive(ctx,album);err!=nil{t.Fatal(err)}

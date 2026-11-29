@@ -13,7 +13,13 @@ import (
  "github.com/gotd/td/telegram/query/dialogs"
  "github.com/gotd/td/telegram/query/messages"
  "github.com/gotd/td/tg"
+ "github.com/hctty27/telegram-backup/internal/monitor"
 )
+
+// ErrSourceMediaChanged means a successful message lookup did not find the
+// exact source attachment and expected size. Do not confuse it with a failed
+// request or an expired file reference.
+var ErrSourceMediaChanged=errors.New("media missing or changed since discovery")
 
 type Media struct{
  MessageID int
@@ -118,7 +124,6 @@ func extract(e messages.Elem)(Media,bool){
 
 
 type Page struct{Media []Media;First,Last int;Count int;Complete bool}
-var errPage=errors.New("history page limit")
 
 // ReadPage limits each scan to 100 messages; cursor advances only in the
 // caller's durable transaction after every media record has been inserted.
@@ -133,12 +138,11 @@ func(s *Service)ReadPage(ctx context.Context,account int64,peer tg.InputPeerClas
    if p.Count==0{p.First=id}else if id>=p.Last{return errors.New("non-descending history")}
    p.Last=id;p.Count++
    if m,ok:=extract(e);ok{p.Media=append(p.Media,m)}
-   if p.Count>=100{return errPage}
+   if p.Count>=100{return nil}
   }
   if err:=iter.Err();err!=nil{return err}
   p.Complete=true;return nil
  })
- if errors.Is(err,errPage){err=nil}
  return p,err
 }
 
@@ -149,9 +153,11 @@ func(s *Service)Fetch(ctx context.Context,account int64,peer tg.InputPeerClass,m
   list,err:=query.Messages(c.API()).GetMessagesWithEntities(ctx,peer,msgID);if err!=nil{return err}
   for _,e:=range list{
    m,loc,ok:=resolveMedia(e,key);if !ok||m.MessageID!=msgID||m.Key!=key||m.Size!=expected||!samePeer(peer,e.Peer){continue}
-   _,err=c.Download(loc).WithSize(expected).WithVerify(true).WithOffset(offset).Stream(ctx,w);return err
+   streamCtx,watch:=monitor.WatchIdle(ctx,monitor.DownloadIdleTimeout)
+   _,err=c.Download(loc).WithSize(expected).WithVerify(true).WithOffset(offset).Stream(streamCtx,watch.Writer(w))
+   return watch.Finish(streamCtx,err)
   }
-  return errors.New("media missing or changed since discovery")
+  return ErrSourceMediaChanged
  })
 }
 

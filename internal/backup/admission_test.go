@@ -42,6 +42,29 @@ func TestFairAdmissionDatabase(t *testing.T){
    if n==2||n==3&&peer==1{selected=append(selected,media)}else{rejected=append(rejected,media)}
   }
  }
+ // The cooldown is shared by all chats of this account and survives worker
+ // restarts. It must block new admissions without changing discovered media.
+ if _,err=tx.Exec(ctx,"UPDATE telegram_accounts SET flood_wait_until=now()+interval '1 hour' WHERE id=$1",account);err!=nil{t.Fatal(err)}
+ if err=e.admit(ctx,tx);err!=nil{t.Fatal(err)}
+ var duringCooldown int
+ if err=tx.QueryRow(ctx,`SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE c.account_id=$1 AND f.download_enqueued`,account).Scan(&duringCooldown);err!=nil||duringCooldown!=0{t.Fatalf("admitted during cooldown=%d: %v",duringCooldown,err)}
+ if _,err=tx.Exec(ctx,"UPDATE telegram_accounts SET flood_wait_until='-infinity',network_wait_until=now()+interval '1 minute' WHERE id=$1",account);err!=nil{t.Fatal(err)}
+ if err=e.admit(ctx,tx);err!=nil{t.Fatal(err)}
+ if err=tx.QueryRow(ctx,`SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE c.account_id=$1 AND f.download_enqueued`,account).Scan(&duringCooldown);err!=nil||duringCooldown!=0{t.Fatalf("admitted during network cooldown=%d: %v",duringCooldown,err)}
+ if _,err=tx.Exec(ctx,"UPDATE telegram_accounts SET network_wait_until='-infinity',auth_required=true WHERE id=$1",account);err!=nil{t.Fatal(err)}
+ if err=e.admit(ctx,tx);err!=nil{t.Fatal(err)}
+ if err=tx.QueryRow(ctx,`SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE c.account_id=$1 AND f.download_enqueued`,account).Scan(&duringCooldown);err!=nil||duringCooldown!=0{t.Fatalf("admitted during authorization gate=%d: %v",duringCooldown,err)}
+ if _,err=tx.Exec(ctx,"UPDATE telegram_accounts SET auth_required=false WHERE id=$1",account);err!=nil{t.Fatal(err)}
+ if _,err=tx.Exec(ctx,"UPDATE storage_remotes SET cooldown_until=now()+interval '1 minute',cooldown_code='DRIVE_NETWORK' WHERE id=$1",remote);err!=nil{t.Fatal(err)}
+ if err=e.admit(ctx,tx);err!=nil{t.Fatal(err)}
+ if err=tx.QueryRow(ctx,`SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE c.account_id=$1 AND f.download_enqueued`,account).Scan(&duringCooldown);err!=nil||duringCooldown!=0{t.Fatalf("admitted during destination cooldown=%d: %v",duringCooldown,err)}
+ if _,err=tx.Exec(ctx,"UPDATE storage_remotes SET cooldown_until='-infinity',cooldown_code='' WHERE id=$1",remote);err!=nil{t.Fatal(err)}
+ // All three chats share one recovery admission slot.
+ if _,err=tx.Exec(ctx,"UPDATE telegram_accounts SET network_wait_until=now()-interval '1 second',network_failures=3,network_backoff_level=2 WHERE id=$1",account);err!=nil{t.Fatal(err)}
+ if err=e.admit(ctx,tx);err!=nil{t.Fatal(err)}
+ if err=e.admit(ctx,tx);err!=nil{t.Fatal(err)}
+ if err=tx.QueryRow(ctx,`SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE c.account_id=$1 AND f.download_enqueued`,account).Scan(&duringCooldown);err!=nil||duringCooldown!=1{t.Fatalf("recovery admission=%d want 1: %v",duringCooldown,err)}
+ if _,err=tx.Exec(ctx,"UPDATE telegram_accounts SET network_wait_until='-infinity',network_failures=0,network_backoff_level=0 WHERE id=$1",account);err!=nil{t.Fatal(err)}
  if err=e.admit(ctx,tx);err!=nil{t.Fatal(err)}
  // Interleaving gives one slot to each group before the fourth slot
  // goes to the first group's second candidate.
@@ -54,4 +77,18 @@ func TestFairAdmissionDatabase(t *testing.T){
  if err=e.admit(ctx,tx);err!=nil{t.Fatal(err)}
  var count int
  if err=tx.QueryRow(ctx,`SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE c.account_id=$1 AND f.download_enqueued`,account).Scan(&count);err!=nil||count!=4{t.Fatalf("global window count=%d: %v",count,err)}
+ var firstChat int64
+ if err=tx.QueryRow(ctx,"SELECT m.chat_id FROM media_files f JOIN messages m ON m.id=f.message_id WHERE f.id=$1",selected[0]).Scan(&firstChat);err!=nil{t.Fatal(err)}
+ if room,err:=ManualDownloadRoom(ctx,tx,firstChat);err!=nil||room{t.Fatalf("manual retry bypassed full window: %v %v",room,err)}
+ // Fixture only: make the first chat's two jobs future retries. They
+ // still exist in River and must remain visible to backlog accounting.
+ if _,err=tx.Exec(ctx,`UPDATE river_job SET state='retryable',scheduled_at=now()+interval '1 hour' WHERE kind='media_download' AND (args->>'media_id')::bigint IN ($1,$2)`,selected[0],selected[1]);err!=nil{t.Fatal(err)}
+ if room,err:=ManualDownloadRoom(ctx,tx,firstChat);err!=nil||!room{t.Fatalf("future retries did not release manual window: %v %v",room,err)}
+ if err=e.admit(ctx,tx);err!=nil{t.Fatal(err)}
+ if err=tx.QueryRow(ctx,`SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE c.account_id=$1 AND f.download_enqueued`,account).Scan(&count);err!=nil||count!=6{t.Fatalf("future retries must release two slots, count=%d: %v",count,err)}
+ var delayed int
+ if err=tx.QueryRow(ctx,`SELECT count(*) FROM river_job WHERE kind='media_download' AND (args->>'media_id')::bigint IN ($1,$2) AND state='retryable' AND scheduled_at>now()`,selected[0],selected[1]).Scan(&delayed);err!=nil||delayed!=2{t.Fatalf("original retry jobs not retained=%d: %v",delayed,err)}
+ if _,err=tx.Exec(ctx,`UPDATE river_job SET scheduled_at=now()-interval '1 second' WHERE kind='media_download' AND (args->>'media_id')::bigint IN ($1,$2)`,selected[0],selected[1]);err!=nil{t.Fatal(err)}
+ if err=e.admit(ctx,tx);err!=nil{t.Fatal(err)}
+ if err=tx.QueryRow(ctx,`SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE c.account_id=$1 AND f.download_enqueued`,account).Scan(&count);err!=nil||count!=6{t.Fatalf("due retries must count toward admission, count=%d: %v",count,err)}
 }
