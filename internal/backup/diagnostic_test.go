@@ -25,6 +25,10 @@ func TestTransferDiagnostic(t *testing.T) {
 		{"source", fmt.Errorf("secret: %w", errors.New("media missing or changed since discovery")), "SOURCE_MEDIA_CHANGED:"},
 		{"unknown", errors.New("https://private.example/?access_token=secret"), "UNKNOWN:"},
 		{"unknown rpc", tgerr.New(400, "SECRET_TOKEN"), "TELEGRAM_RPC:"},
+        {"invalid file", tgerr.New(400, "FILE_ID_INVALID"), "TELEGRAM_MEDIA_INVALID: FILE_ID_INVALID"},
+        {"invalid location", tgerr.New(400, "LOCATION_INVALID"), "TELEGRAM_MEDIA_INVALID: LOCATION_INVALID"},
+        {"invalid message", tgerr.New(400, "MSG_ID_INVALID"), "TELEGRAM_MEDIA_INVALID: MSG_ID_INVALID"},
+        {"invalid message long", tgerr.New(400, "MESSAGE_ID_INVALID"), "TELEGRAM_MEDIA_INVALID: MESSAGE_ID_INVALID"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
