@@ -164,6 +164,10 @@ func(m *Managed)TestRemote(ctx context.Context,name string)error{
  return m.withRemote(ctx,name,func(r *Rclone)error{return r.TestRemote(ctx,name)})
 }
 func(m *Managed)UploadVerified(ctx context.Context,source,name,key string)(v Verified,err error){
- err=m.withRemote(ctx,name,func(r *Rclone)error{var e error;v,e=r.UploadVerified(ctx,source,name,key);return e})
+ // Hashing is local and can overlap across upload workers. Keep the
+ // remote gate for all provider I/O and OAuth writeback until the shared
+ // credential owner and destination-level coordination are implemented.
+ p,err:=prepareUpload(ctx,source,name,key);if err!=nil{return v,err}
+ err=m.withRemote(ctx,name,func(r *Rclone)error{var e error;v,e=r.uploadPrepared(ctx,p);return e})
  return v,err
 }
