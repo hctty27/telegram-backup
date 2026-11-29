@@ -51,7 +51,7 @@ func ManualDownloadRoom(ctx context.Context,tx pgx.Tx,chat int64)(bool,error){
  SELECT a.media_id,a.chat_id FROM active a JOIN backup_policies p ON p.chat_id=a.chat_id
  JOIN telegram_chats c ON c.id=a.chat_id JOIN telegram_accounts t ON t.id=c.account_id
  WHERE a.kind='media_download' AND NOT (a.state IN ('retryable','scheduled') AND a.scheduled_at>now())
- AND t.enabled AND t.flood_wait_until<=now() AND t.network_wait_until<=now()
+ AND t.enabled AND NOT t.auth_required AND t.flood_wait_until<=now() AND t.network_wait_until<=now()
  AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.download_enabled))
  SELECT count(DISTINCT media_id)<$2 AND count(DISTINCT media_id) FILTER(WHERE chat_id=$1)<$3 FROM runnable`,chat,settings.DownloadWindow,settings.ChatDownloadWindow).Scan(&allowed)
  return allowed,err
@@ -71,14 +71,14 @@ func(e *Engine) admit(ctx context.Context,tx pgx.Tx)error{
  global_capacity AS (SELECT greatest(0,$2-count(DISTINCT a.media_id)) AS n FROM active a
  JOIN backup_policies p ON p.chat_id=a.chat_id
  JOIN telegram_chats c ON c.id=a.chat_id JOIN telegram_accounts t ON t.id=c.account_id
- WHERE a.kind='media_download' AND NOT (a.state IN ('retryable','scheduled') AND a.scheduled_at>now()) AND t.enabled AND t.flood_wait_until<=now() AND t.network_wait_until<=now() AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.download_enabled)),
+ WHERE a.kind='media_download' AND NOT (a.state IN ('retryable','scheduled') AND a.scheduled_at>now()) AND t.enabled AND NOT t.auth_required AND t.flood_wait_until<=now() AND t.network_wait_until<=now() AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.download_enabled)),
  candidates AS (
  SELECT f.id,m.chat_id,row_number() OVER(PARTITION BY m.chat_id ORDER BY
  CASE WHEN f.discovered_live OR f.created_at<=now()-make_interval(secs=>$4) THEN 0 ELSE 1 END,f.id) AS rn
  FROM media_files f JOIN messages m ON m.id=f.message_id
  JOIN backup_policies p ON p.chat_id=m.chat_id
  JOIN telegram_chats c ON c.id=m.chat_id JOIN telegram_accounts t ON t.id=c.account_id
- WHERE t.enabled AND c.enabled AND t.flood_wait_until<=now() AND t.network_wait_until<=now() AND NOT f.download_enqueued AND f.state='discovered' AND f.cancelled_at IS NULL AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.download_enabled)
+ WHERE t.enabled AND c.enabled AND NOT t.auth_required AND t.flood_wait_until<=now() AND t.network_wait_until<=now() AND NOT f.download_enqueued AND f.state='discovered' AND f.cancelled_at IS NULL AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.download_enabled)
  )
  SELECT c.id FROM candidates c LEFT JOIN counts a ON a.chat_id=c.chat_id
  WHERE coalesce(a.delayed,0)<$5 AND c.rn<=greatest(0,least($1-coalesce(a.n,0),$3-coalesce(a.downloads,0)))
