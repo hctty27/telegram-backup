@@ -64,9 +64,13 @@ func TestFairAdmissionDatabase(t *testing.T){
  if err=e.admit(ctx,tx);err!=nil{t.Fatal(err)}
  var count int
  if err=tx.QueryRow(ctx,`SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE c.account_id=$1 AND f.download_enqueued`,account).Scan(&count);err!=nil||count!=4{t.Fatalf("global window count=%d: %v",count,err)}
+ var firstChat int64
+ if err=tx.QueryRow(ctx,"SELECT m.chat_id FROM media_files f JOIN messages m ON m.id=f.message_id WHERE f.id=$1",selected[0]).Scan(&firstChat);err!=nil{t.Fatal(err)}
+ if room,err:=ManualDownloadRoom(ctx,tx,firstChat);err!=nil||room{t.Fatalf("manual retry bypassed full window: %v %v",room,err)}
  // Fixture only: make the first chat's two jobs future retries. They
  // still exist in River and must remain visible to backlog accounting.
  if _,err=tx.Exec(ctx,`UPDATE river_job SET state='retryable',scheduled_at=now()+interval '1 hour' WHERE kind='media_download' AND (args->>'media_id')::bigint IN ($1,$2)`,selected[0],selected[1]);err!=nil{t.Fatal(err)}
+ if room,err:=ManualDownloadRoom(ctx,tx,firstChat);err!=nil||!room{t.Fatalf("future retries did not release manual window: %v %v",room,err)}
  if err=e.admit(ctx,tx);err!=nil{t.Fatal(err)}
  if err=tx.QueryRow(ctx,`SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE c.account_id=$1 AND f.download_enqueued`,account).Scan(&count);err!=nil||count!=6{t.Fatalf("future retries must release two slots, count=%d: %v",count,err)}
  var delayed int
