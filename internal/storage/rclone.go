@@ -50,20 +50,59 @@ func(r *Rclone)command(ctx context.Context,args ...string)*exec.Cmd{
  // Explicit argument vector; never invoke a shell or inherit a user-provided command.
  return exec.CommandContext(ctx,"rclone",append([]string{"--config",r.Config},args...)...)
 }
+// preparedUpload holds local file identity and digests. Preparing does not
+// use remote credentials or make any provider requests.
+type preparedUpload struct{
+ source,remote,key,dest string
+ info os.FileInfo
+ bytes int64
+ sha256,md5 string
+}
+func prepareUpload(ctx context.Context,source,remote,key string)(preparedUpload,error){
+ var p preparedUpload
+ dest,err:=destination(remote,key);if err!=nil{return p,err}
+ if !filepath.IsAbs(source){return p,errors.New("absolute local source required")}
+ if err=ctx.Err();err!=nil{return p,err}
+ f,err:=os.Open(source);if err!=nil{return p,err}
+ defer f.Close()
+ st,err:=f.Stat();if err!=nil||!st.Mode().IsRegular(){return p,errors.New("source is not a regular file")}
+ sha,md:=sha256.New(),md5.New()
+ n,err:=io.Copy(io.MultiWriter(sha,md),&contextReader{ctx:ctx,r:f});if err!=nil{
+  if ctx.Err()!=nil{return p,ctx.Err()}
+  return p,errors.New("cannot hash staged file")
+ }
+ if n!=st.Size(){return p,errors.New("cannot hash staged file")}
+ p=preparedUpload{source:source,remote:remote,key:key,dest:dest,info:st,bytes:n,sha256:hex.EncodeToString(sha.Sum(nil)),md5:hex.EncodeToString(md.Sum(nil))}
+ if err=p.validateSource();err!=nil{return preparedUpload{},err}
+ return p,nil
+}
+type contextReader struct{ctx context.Context;r io.Reader}
+func(r *contextReader)Read(b []byte)(int,error){
+ if err:=r.ctx.Err();err!=nil{return 0,err}
+ return r.r.Read(b)
+}
+// Stage ownership guarantees immutability. Recheck identity, size and mtime
+// after hashing and again after waiting for remote admission.
+func(p preparedUpload)validateSource()error{
+ st,err:=os.Stat(p.source)
+ if err!=nil||!st.Mode().IsRegular()||!os.SameFile(st,p.info)||st.Size()!=p.bytes||!st.ModTime().Equal(p.info.ModTime()){
+  return errors.New("staged file changed since preparation")
+ }
+ return nil
+}
 func(r *Rclone)UploadVerified(ctx context.Context,source,remote,key string)(Verified,error){
+ p,err:=prepareUpload(ctx,source,remote,key);if err!=nil{return Verified{},err}
+ return r.uploadPrepared(ctx,p)
+}
+func(r *Rclone)uploadPrepared(ctx context.Context,p preparedUpload)(Verified,error){
  r.mu.Lock();defer r.mu.Unlock()
  var result Verified
+ if err:=ctx.Err();err!=nil{return result,err}
  cfg,err:=os.Lstat(r.Config)
  if err!=nil||!cfg.Mode().IsRegular()||cfg.Mode().Perm()&0077!=0{return result,errors.New("private rclone config required")}
- dest,err:=destination(remote,key);if err!=nil{return result,err}
- f,err:=os.Open(source);if err!=nil{return result,err}
- defer f.Close()
- st,err:=f.Stat();if err!=nil||!st.Mode().IsRegular(){return result,errors.New("source is not a regular file")}
- sha,md:=sha256.New(),md5.New()
- n,err:=io.Copy(io.MultiWriter(sha,md),f);if err!=nil||n!=st.Size(){return result,errors.New("cannot hash staged file")}
- if !filepath.IsAbs(source){return result,errors.New("absolute local source required")}
- localSHA:=hex.EncodeToString(sha.Sum(nil))
- localMD:=hex.EncodeToString(md.Sum(nil))
+ if err=p.validateSource();err!=nil{return result,err}
+ source,remote,key,dest:=p.source,p.remote,p.key,p.dest
+ n,localSHA,localMD:=p.bytes,p.sha256,p.md5
  parent:=path.Dir(key)
  if parent=="."{parent=""}
  // Ensure the parent exists before listing; never interpret an arbitrary
@@ -87,7 +126,7 @@ func(r *Rclone)UploadVerified(ctx context.Context,source,remote,key string)(Veri
  // No high-level automatic copy retry: a job retry runs preflight again.
  copyCtx,watch:=monitor.WatchIdle(ctx,monitor.UploadIdleTimeout)
  cmd:=r.command(copyCtx,"copyto",source,dest,"--immutable","--checksum","--retries","1","--low-level-retries","10","--use-json-log","--stats","1s","--stats-log-level","NOTICE")
- logs:=&statsWriter{report:func(n int64){if n<=st.Size(){watch.Report(n)};monitor.Report(ctx,n)}}
+ logs:=&statsWriter{report:func(n int64){if n<=p.bytes{watch.Report(n)};monitor.Report(ctx,n)}}
  cmd.Stdout=io.Discard;cmd.Stderr=logs
  err=cmd.Run()
  if err!=nil{err=logs.failure(copyCtx,"cloud upload failed")}
