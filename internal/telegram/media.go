@@ -184,17 +184,23 @@ func(i fileRPCInvoker)Invoke(ctx context.Context,input bin.Encoder,output bin.De
 // Fetch resolves a fresh Telegram file reference for every attempt, rather
 // than persisting an expiring reference. Verify the media identity and size.
 func(s *Service)Fetch(ctx context.Context,account int64,peer tg.InputPeerClass,msgID int,key string,expected,offset int64,w io.Writer)error{
+ monitor.SetPhase(ctx,monitor.WaitingTelegram)
  return s.authorizedConcurrent(ctx,account,func(ctx context.Context,c *gotd.Client)error{
+  monitor.SetPhase(ctx,monitor.MessageLookup)
   list,err:=query.Messages(c.API()).GetMessagesWithEntities(ctx,peer,msgID);if err!=nil{return withFetchPhase("message_lookup",err)}
   for _,e:=range list{
    m,loc,ok:=resolveMedia(e,key);if !ok||m.MessageID!=msgID||m.Key!=key||m.Size!=expected||!samePeer(peer,e.Peer){continue}
    // The file's DC is not necessarily the account's primary DC. In
    // particular getFileHashes may fail before getFile can redirect.
    if m.DCID<=0{return withFetchPhase("file_dc",errors.New("media data center unavailable"))}
+   monitor.SetPhase(ctx,monitor.ConnectingDC)
    inv,err:=c.FileDC(ctx,m.DCID);if err!=nil{return withFetchPhase("file_dc",err)}
+   monitor.SetPhase(ctx,monitor.Downloading)
    streamCtx,watch:=monitor.WatchIdle(ctx,monitor.DownloadIdleTimeout)
    _,err=c.DownloadVia(fileRPCInvoker{next:inv},loc).WithSize(expected).WithVerify(true).WithOffset(offset).Stream(streamCtx,watch.Writer(w))
-   return withFetchPhase("stream",watch.Finish(streamCtx,err))
+   err=watch.Finish(streamCtx,err)
+   if err==nil{monitor.SetPhase(ctx,monitor.Finalizing)}
+   return withFetchPhase("stream",err)
   }
   return ErrSourceMediaChanged
  })
