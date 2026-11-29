@@ -97,12 +97,20 @@ func(e *Engine)Sync(ctx context.Context,a queue.SyncArgs)error{
  var kind,mode string
  var interval,mask int
  var boundary,generation int64
- err:=e.Pool.QueryRow(ctx,`SELECT c.account_id,c.peer_kind,c.peer_id,coalesce(c.access_hash,0),p.remote_id,p.scan_interval_seconds,
+ // Check durable backlog before making any Telegram request. Use the same
+ // chat-first lock order as policy changes and the final page commit.
+ pre,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer pre.Rollback(ctx)
+ var preChat int64
+ if err=pre.QueryRow(ctx,"SELECT id FROM telegram_chats WHERE id=$1 FOR UPDATE",a.ChatID).Scan(&preChat);errors.Is(err,pgx.ErrNoRows){return nil}else if err!=nil{return err}
+ err=pre.QueryRow(ctx,`SELECT c.account_id,c.peer_kind,c.peer_id,coalesce(c.access_hash,0),p.remote_id,p.scan_interval_seconds,
  s.incremental_high_water,coalesce(s.history_before_id,0),s.scan_high_water,p.backup_mode,coalesce(p.boundary_message_id,0),p.media_mask,s.scan_generation
  FROM telegram_chats c JOIN telegram_accounts a ON a.id=c.account_id JOIN backup_policies p ON p.chat_id=c.id
  JOIN storage_remotes r ON r.id=p.remote_id JOIN sync_checkpoints s ON s.chat_id=c.id
- WHERE c.id=$1 AND c.enabled AND a.enabled AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.enabled) AND r.enabled AND (p.backup_mode<>'history' OR NOT s.history_complete)`,a.ChatID).Scan(&account,&kind,&peerID,&hash,&remote,&interval,&high,&before,&scanHigh,&mode,&boundary,&mask,&generation)
+ WHERE c.id=$1 AND c.enabled AND a.enabled AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.enabled) AND r.enabled AND (p.backup_mode<>'history' OR NOT s.history_complete) FOR UPDATE OF p,s`,a.ChatID).Scan(&account,&kind,&peerID,&hash,&remote,&interval,&high,&before,&scanHigh,&mode,&boundary,&mask,&generation)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
+ held,err:=e.historyBudget(ctx,pre,a.ChatID);if err!=nil{return err}
+ if err=pre.Commit(ctx);err!=nil{return err}
+ if held{return nil}
  peer,err:=tgservice.Peer(kind,peerID,hash);if err!=nil{return err}
  page,err:=e.Telegram.ReadPage(ctx,account,peer,int(high),int(before))
  if err!=nil{
