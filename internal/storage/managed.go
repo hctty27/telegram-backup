@@ -14,6 +14,7 @@ import (
  "time"
 
  "github.com/hctty27/telegram-backup/internal/security"
+ "github.com/hctty27/telegram-backup/internal/monitor"
  "github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -164,6 +165,7 @@ func(m *Managed)TestRemote(ctx context.Context,name string)error{
  return m.withRemote(ctx,name,func(r *Rclone)error{return r.TestRemote(ctx,name)})
 }
 func(m *Managed)UploadVerified(ctx context.Context,source,name,key string)(v Verified,err error){
+ monitor.SetPhase(ctx,monitor.WaitingStorage)
  err=m.withRemote(ctx,name,func(r *Rclone)error{var e error;v,e=r.UploadVerified(ctx,source,name,key);return e})
  return v,err
 }
