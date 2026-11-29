@@ -21,9 +21,9 @@ func TestIdleTimeout(t *testing.T) {
 func TestIdleForwardProgress(t *testing.T) {
 	ctx,w:=WatchIdle(context.Background(),200*time.Millisecond)
 	defer w.Finish(ctx,nil)
+	writer:=w.Writer(io.Discard)
 	for i:=0;i<5;i++{
-		if _,err:=w.Writer(io.Discard).Write([]byte("x"));err!=nil{t.Fatal(err)}
-		w.Report(int64(i+2))
+		if _,err:=writer.Write([]byte("x"));err!=nil{t.Fatal(err)}
 		select{
 		case <-ctx.Done():t.Fatal("forward progress incorrectly cancelled")
 		case <-time.After(50*time.Millisecond):
@@ -56,4 +56,15 @@ func TestIdleParentCancellation(t *testing.T) {
 	cancel()
 	<-ctx.Done()
 	if !errors.Is(w.Finish(ctx,ctx.Err()),context.Canceled){t.Fatal("parent cancellation misclassified")}
+}
+
+func TestIdlePreservesProviderFailure(t *testing.T) {
+	ctx,w:=WatchIdle(context.Background(),20*time.Millisecond)
+	defer w.Finish(ctx,nil)
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):t.Fatal("idle cancellation did not fire")
+	}
+	providerErr:=errors.New("provider failure")
+	if !errors.Is(w.Finish(ctx,providerErr),providerErr){t.Fatal("provider error must not be replaced by idle cause")}
 }
