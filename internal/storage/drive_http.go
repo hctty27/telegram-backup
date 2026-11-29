@@ -3,6 +3,10 @@ package storage
 import (
  "bytes"
  "context"
+ "crypto/sha256"
+ "encoding/hex"
+ "mime"
+ "path"
  "encoding/json"
  "errors"
  "fmt"
@@ -73,7 +77,7 @@ func driveHTTPFault(status int,body []byte)error{
 func safeDriveURL(raw string,session bool)bool{
  u,err:=url.Parse(raw)
  if err!=nil||u.Scheme!="https"||u.Host!="www.googleapis.com"||u.User!=nil||u.Fragment!=""||u.Opaque!=""{return false}
- if session{return u.Path=="/upload/drive/v3/files"&&u.Query().Get("upload_id")!=""}
+ if session{return (u.Path=="/upload/drive/v3/files"||u.Path=="/resumable/upload/drive/v3/files")&&u.Query().Get("upload_id")!=""}
  return strings.HasPrefix(u.Path,"/drive/v3/")||u.Path=="/upload/drive/v3/files"
 }
 func(d *driveHTTP) request(ctx context.Context,method,raw string,session bool,headers http.Header,body io.Reader,length int64,allowed ...int)(*http.Response,error){
@@ -165,9 +169,11 @@ func(d *driveHTTP)upload(ctx context.Context,id,parent,name string,p preparedUpl
  if !validDriveID(id)||!validDriveID(parent)||p.bytes<=0{return f,errors.New("invalid Drive upload intent")}
  if err:=p.validateSource();err!=nil{return f,err}
  src,err:=openPreparedSource(p);if err!=nil{return f,err};defer src.Close()
- raw,err:=json.Marshal(map[string]any{"id":id,"name":name,"parents":[]string{parent},"modifiedTime":p.info.ModTime().UTC().Format(time.RFC3339Nano)})
+ contentType:=mime.TypeByExtension(strings.ToLower(path.Ext(name)))
+ if contentType==""||strings.HasPrefix(contentType,"application/vnd.google-apps."){contentType="application/octet-stream"}
+ raw,err:=json.Marshal(map[string]any{"id":id,"name":name,"mimeType":contentType,"parents":[]string{parent},"modifiedTime":p.info.ModTime().UTC().Format(time.RFC3339Nano)})
  if err!=nil{return f,errors.New("invalid Drive upload metadata")}
- h:=http.Header{"Content-Type":{"application/json; charset=UTF-8"},"X-Upload-Content-Type":{"application/octet-stream"},"X-Upload-Content-Length":{strconv.FormatInt(p.bytes,10)}}
+ h:=http.Header{"Content-Type":{"application/json; charset=UTF-8"},"X-Upload-Content-Type":{contentType},"X-Upload-Content-Length":{strconv.FormatInt(p.bytes,10)}}
  initURL:=driveUploadAPI+"?uploadType=resumable&supportsAllDrives=true&fields="+url.QueryEscape(driveFields)
  res,err:=d.request(ctx,"POST",initURL,false,h,bytes.NewReader(raw),int64(len(raw)),200,201)
  if driveStatus(err,409){return d.get(ctx,id)}
@@ -177,7 +183,7 @@ func(d *driveHTTP)upload(ctx context.Context,id,parent,name string,p preparedUpl
  for offset:=int64(0);offset<p.bytes;{
   end:=min(offset+driveChunkSize,p.bytes)
   n:=end-offset
-  h:=http.Header{"Content-Type":{"application/octet-stream"},"Content-Range":{fmt.Sprintf("bytes %d-%d/%d",offset,end-1,p.bytes)}}
+  h:=http.Header{"Content-Type":{contentType},"Content-Range":{fmt.Sprintf("bytes %d-%d/%d",offset,end-1,p.bytes)}}
   res,err=d.request(ctx,"PUT",session,true,h,io.NewSectionReader(src,offset,n),n,200,201,308)
   if err!=nil{return f,err}
   if res.StatusCode==308{
@@ -220,5 +226,18 @@ func verifyDriveObject(f driveObject,parent,name string,p preparedUpload)(Verifi
  }else if f.MD5!=""{
   if !strings.EqualFold(f.MD5,p.md5){return Verified{},errors.New("remote MD5 mismatch")}
  }else{return Verified{},errors.New("remote checksum unavailable")}
+ return Verified{ID:f.ID,Bytes:p.bytes,SHA256:p.sha256},nil
+}
+
+func(d *driveHTTP)verify(ctx context.Context,f driveObject,parent,name string,p preparedUpload)(Verified,error){
+ if f.SHA256!=""||f.MD5!=""{return verifyDriveObject(f,parent,name,p)}
+ // Only fall back to content readback for an otherwise valid binary object.
+ n,err:=strconv.ParseInt(f.Size,10,64)
+ if err!=nil||n!=p.bytes||!validDriveID(f.ID)||f.Name!=name||f.Trashed||f.MIME==driveFolderMIME||len(f.Parents)!=1||f.Parents[0]!=parent{return Verified{},errors.New("remote object identity or size mismatch")}
+ res,err:=d.request(ctx,"GET",driveAPI+"files/"+url.PathEscape(f.ID)+"?alt=media&supportsAllDrives=true",false,nil,nil,0,200);if err!=nil{return Verified{},err}
+ defer res.Body.Close()
+ hash:=sha256.New()
+ n,err=io.Copy(hash,io.LimitReader(res.Body,p.bytes+1))
+ if err!=nil||n!=p.bytes||hex.EncodeToString(hash.Sum(nil))!=p.sha256{return Verified{},errors.New("remote readback verification failed")}
  return Verified{ID:f.ID,Bytes:p.bytes,SHA256:p.sha256},nil
 }
