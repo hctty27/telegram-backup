@@ -88,13 +88,14 @@ for(const [label,type,options] of cases){
   }
   if(name==="tasks"||name==="archive"){
    const params=new URL(req.url()).searchParams;
-   const source=name==="tasks"?[task,deferredTask,...Array.from({length:123},(_,i)=>({...task,id:String(100+i),filename:"history-"+i+".mp4",state:"discovered",queue_state:null}))]:fixtures.archive;
+   const source=name==="tasks"?[task,deferredTask,...Array.from({length:123},(_,i)=>({...task,id:String(100+i),filename:"history-"+i+".mp4",state:i===0?"retry_wait":"discovered",queue_state:i===0?"retryable":null,next_retry_at:i===0?new Date(Date.now()+3600000).toISOString():null}))]:fixtures.archive;
    if(!params.has("limit"))return route.fulfill({json:source.slice(0,100)});
    const search=params.get("search")||"",state=params.get("state")||"";
    const filtered=source.filter(r=>(!search||r.filename.toLowerCase().includes(search.toLowerCase()))&&(!state||r.state===state));
    const offset=Number(params.get("offset")),limit=Number(params.get("limit"));
    return route.fulfill({json:{rows:filtered.slice(offset,offset+limit),total:filtered.length}});
   }
+  if(name==="tasks/100/retry"&&req.method()==="POST")return route.fulfill({status:409,contentType:"text/plain",body:"retry_window_full\n"});
   if(name==="tasks/5/cancel"&&req.method()==="POST"){deferredTask={...deferredTask,state:"cancelled",can_discard_partial:true};return route.fulfill({json:{ok:true}});}
   if(name==="tasks/5/discard-partial"&&req.method()==="POST"){assert.equal(deferredTask.state,"cancelled");assert.equal(req.postDataJSON().confirm,true);return route.fulfill({json:{ok:true,removed_bytes:4096}});}
   if(name==="tasks/5/retry"&&req.method()==="POST"){deferredTask={...deferredTask,state:"discovered"};return route.fulfill({json:{ok:true}});}
@@ -193,6 +194,13 @@ for(const [label,type,options] of cases){
    }else await page.locator("table").waitFor({state:"visible"});
    await noOverflow(page,label+" "+name);
    if(name==="任务中心"){
+    await page.getByLabel("选择等待重试任务").selectOption("100");
+    await page.getByRole("button",{name:"立即重试",exact:true}).click();
+    await page.getByText("下载分派窗口已满（全局、单群组或账号恢复期限制），请稍后重试。",{exact:true}).waitFor();
+    await page.getByRole("checkbox",{name:"history-0.mp4 · 等待重试",exact:true}).check();
+    await page.getByRole("button",{name:"重试选中项（1）",exact:true}).click();
+    await page.getByText("history-0.mp4：下载分派窗口已满（全局、单群组或账号恢复期限制），请稍后重试。",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"清除选择",exact:true}).click();
     await page.getByLabel("选择待取消任务").selectOption("5");
     await page.getByRole("button",{name:"取消任务",exact:true}).click();
     await page.getByText("已取消，保留本地与云端文件",{exact:true}).waitFor();
