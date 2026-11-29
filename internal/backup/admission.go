@@ -110,10 +110,13 @@ type QueueStats struct{
  Cancelling int64 `json:"cancelling"`
  PendingBytes int64 `json:"pending_bytes"`
  Backpressured bool `json:"backpressured"`
+ HistoryPending int64 `json:"history_pending"`
+ HistoryHighWater int `json:"history_high_water"`
+ HistoryLowWater int `json:"history_low_water"`
 }
 
 func(e *Engine) ChatQueueStats(ctx context.Context,chat int64)(QueueStats,error){
- var s QueueStats
+ s:=QueueStats{HistoryHighWater:HistoryHighWater,HistoryLowWater:HistoryLowWater}
  err:=e.Pool.QueryRow(ctx,`WITH active AS (`+activeJobsSQL+`),
  media AS (SELECT f.* FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=$1),
  status AS (SELECT media_id,
@@ -134,7 +137,8 @@ func(e *Engine) ChatQueueStats(ctx context.Context,chat int64)(QueueStats,error)
  count(*) FILTER(WHERE f.cancelled_at IS NOT NULL AND j.media_id IS NULL),
  count(*) FILTER(WHERE f.cancelled_at IS NOT NULL AND j.media_id IS NOT NULL),
  coalesce(sum(f.expected_bytes) FILTER(WHERE f.cancelled_at IS NULL AND f.state NOT IN ('completed','blocked','failed') AND (j.media_id IS NOT NULL OR NOT f.download_enqueued)),0)::bigint,
- coalesce((SELECT history_backpressured FROM sync_checkpoints WHERE chat_id=$1),false)
- FROM media f LEFT JOIN status j ON j.media_id=f.id`,chat).Scan(&s.WaitingDownload,&s.Downloading,&s.WaitingUpload,&s.Uploading,&s.Cleanup,&s.Completed,&s.Failed,&s.Cancelled,&s.Cancelling,&s.PendingBytes,&s.Backpressured)
+ coalesce((SELECT history_backpressured FROM sync_checkpoints WHERE chat_id=$1),false),
+ count(*) FILTER(WHERE j.media_id IS NOT NULL OR (NOT f.download_enqueued AND f.state='discovered' AND f.cancelled_at IS NULL))
+ FROM media f LEFT JOIN status j ON j.media_id=f.id`,chat).Scan(&s.WaitingDownload,&s.Downloading,&s.WaitingUpload,&s.Uploading,&s.Cleanup,&s.Completed,&s.Failed,&s.Cancelled,&s.Cancelling,&s.PendingBytes,&s.Backpressured,&s.HistoryPending)
  return s,err
 }
