@@ -50,15 +50,16 @@ func driveINI(c DriveConfig)([]byte,error){
  return []byte(fmt.Sprintf("[%s]\ntype = drive\nclient_id = %s\nclient_secret = %s\nscope = drive\ntoken = %s\nroot_folder_id = %s\n",c.Name,c.ClientID,c.ClientSecret,normalized,c.RootFolderID)),nil
 }
 
-// Managed stores one encrypted rclone INI per remote. Each invocation uses a
-// private directory on tmpfs and persists refreshed OAuth tokens even when
-// an upload fails. Serializing by name avoids stale-token write races.
+// Managed preserves the encrypted Drive INI credential format for upgrades.
+// Native uploads share a credential/fault gate and independent data sessions.
+// rclone remains available for initial authorization and connection checks.
 type Managed struct{
  Pool *pgxpool.Pool
  Box *security.Box
  TempRoot string
  mu sync.Mutex
  gates map[string]chan struct{}
+ drivePaths drivePathGate
 }
 func(m *Managed)lock(ctx context.Context,name string)(func(),error){
  m.mu.Lock()
@@ -121,7 +122,7 @@ func(m *Managed)withRemote(ctx context.Context,name string,fn func(*Rclone)error
   if cooldownCode!=""&&(provider.Code==RateLimited||provider.Code==NetworkFailure){cooldownLevel=min(5,cooldownLevel+1)}else{cooldownLevel=0}
   if wait:=recoveryDelay(provider.Code,cooldownLevel);wait>0&&(provider.Code!=NetworkFailure||networkFailures>=3){
    save,cancel:=context.WithTimeout(context.Background(),5*time.Second)
-   tag,dbErr:=m.Pool.Exec(save,"UPDATE storage_remotes SET cooldown_until=greatest(cooldown_until,now()+make_interval(secs=>$2)),cooldown_code=$3,network_failures=$4,cooldown_level=$5 WHERE name=$1",name,wait.Seconds(),string(provider.Code),networkFailures,cooldownLevel)
+   tag,dbErr:=m.Pool.Exec(save,"UPDATE storage_remotes SET cooldown_until=greatest(cooldown_until,now()+make_interval(secs=>$2)),cooldown_code=$3,network_failures=$4,cooldown_level=$5,drive_fault_generation=drive_fault_generation+1 WHERE name=$1",name,wait.Seconds(),string(provider.Code),networkFailures,cooldownLevel)
    cancel()
    if dbErr!=nil||tag.RowsAffected()!=1{return errors.New("could not persist storage cooldown")}
    opErr=&BackoffError{Code:provider.Code,Wait:wait}
@@ -163,7 +164,10 @@ func(m *Managed)withRemote(ctx context.Context,name string,fn func(*Rclone)error
 func(m *Managed)TestRemote(ctx context.Context,name string)error{
  return m.withRemote(ctx,name,func(r *Rclone)error{return r.TestRemote(ctx,name)})
 }
-func(m *Managed)UploadVerified(ctx context.Context,source,name,key string)(v Verified,err error){
- err=m.withRemote(ctx,name,func(r *Rclone)error{var e error;v,e=r.UploadVerified(ctx,source,name,key);return e})
- return v,err
+func(m *Managed)UploadVerified(ctx context.Context,source,name,key string)(Verified,error){
+ // The managed Drive backend has a single production upload path. The
+ // configured River upload workers determine file-level concurrency.
+ // Do not fall back to rclone: it cannot honor persisted object intents.
+ p,err:=prepareUpload(ctx,source,name,key);if err!=nil{return Verified{},err}
+ return m.uploadDriveParallel(ctx,p)
 }
