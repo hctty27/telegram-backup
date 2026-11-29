@@ -119,7 +119,6 @@ func extract(e messages.Elem)(Media,bool){
 
 
 type Page struct{Media []Media;First,Last int;Count int;Complete bool}
-var errPage=errors.New("history page limit")
 
 // ReadPage limits each scan to 100 messages; cursor advances only in the
 // caller's durable transaction after every media record has been inserted.
@@ -134,12 +133,11 @@ func(s *Service)ReadPage(ctx context.Context,account int64,peer tg.InputPeerClas
    if p.Count==0{p.First=id}else if id>=p.Last{return errors.New("non-descending history")}
    p.Last=id;p.Count++
    if m,ok:=extract(e);ok{p.Media=append(p.Media,m)}
-   if p.Count>=100{return errPage}
+   if p.Count>=100{return nil}
   }
   if err:=iter.Err();err!=nil{return err}
   p.Complete=true;return nil
  })
- if errors.Is(err,errPage){err=nil}
  return p,err
 }
 
