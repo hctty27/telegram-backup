@@ -144,13 +144,20 @@ func(m *Managed)withRemote(ctx context.Context,name string,fn func(*Rclone)error
   cancel()
   if dbErr!=nil{return errors.New("could not reset storage failure count")}
  }
- updated,err:=readConfig(p);if err!=nil{return err};defer clear(updated)
- sealed,err:=m.Box.Seal(purpose(name),updated);if err!=nil{return err}
+ // Once the cooldown is persisted, a credential refresh error must not
+ // turn a known shared fault into a normal per-file failed attempt.
+ refreshError:=func(err error)error{
+  var backoff *BackoffError
+  if errors.As(opErr,&backoff){return opErr}
+  return err
+ }
+ updated,err:=readConfig(p);if err!=nil{return refreshError(err)};defer clear(updated)
+ sealed,err:=m.Box.Seal(purpose(name),updated);if err!=nil{return refreshError(err)}
  // The operation may have been cancelled after OAuth refreshed the token.
  // Persist the refreshed configuration with a separate bounded context.
  save,cancel:=context.WithTimeout(context.Background(),5*time.Second);defer cancel()
  tag,err:=m.Pool.Exec(save,"UPDATE storage_remotes SET config_ciphertext=$2 WHERE name=$1 AND config_ciphertext=$3 AND key_version=1",name,sealed,encrypted)
- if err!=nil||tag.RowsAffected()!=1{return errors.New("could not persist remote credential refresh")}
+ if err!=nil||tag.RowsAffected()!=1{return refreshError(errors.New("could not persist remote credential refresh"))}
  return opErr
 }
 func(m *Managed)TestRemote(ctx context.Context,name string)error{
