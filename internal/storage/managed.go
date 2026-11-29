@@ -116,8 +116,7 @@ func(m *Managed)withRemote(ctx context.Context,name string,fn func(*Rclone)error
   if provider.Code==NetworkFailure{
    // The existing per-remote lock serializes the first operation after
    // expiration, so a failed probe reopens immediately.
-   networkFailures=min(3,networkFailures+1)
-   if cooldownCode!=""{networkFailures=3}
+   networkFailures=networkFailureCount(networkFailures,cooldownCode!="")
   }else{networkFailures=0}
   if wait:=cooldownFor(provider.Code);wait>0&&(provider.Code!=NetworkFailure||networkFailures>=3){
    save,cancel:=context.WithTimeout(context.Background(),5*time.Second)
