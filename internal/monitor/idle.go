@@ -67,7 +67,7 @@ func (w *IdleWatch) Report(n int64) {
 func (w *IdleWatch) Finish(ctx context.Context, err error) error {
 	w.cancel(context.Canceled)
 	<-w.done
-	if err!=nil && errors.Is(context.Cause(ctx),ErrIdle) {
+	if err!=nil && errors.Is(context.Cause(ctx),ErrIdle) && (errors.Is(err,context.Canceled)||errors.Is(err,context.DeadlineExceeded)) {
 		return ErrIdle
 	}
 	return err
