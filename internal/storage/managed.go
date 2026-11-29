@@ -166,9 +166,9 @@ func(m *Managed)TestRemote(ctx context.Context,name string)error{
  return m.withRemote(ctx,name,func(r *Rclone)error{return r.TestRemote(ctx,name)})
 }
 func(m *Managed)UploadVerified(ctx context.Context,source,name,key string)(v Verified,err error){
- // Hashing is local and can overlap across upload workers. Keep the
- // remote gate for all provider I/O and OAuth writeback until the shared
- // credential owner and destination-level coordination are implemented.
+ // Hashing is local and can overlap across upload workers. Native Drive
+ // holds the remote gate only for credentials and short metadata operations;
+ // legacy rclone remains serialized and must not bypass native intents.
  p,err:=prepareUpload(ctx,source,name,key);if err!=nil{return v,err}
  if m.ParallelDrive{return m.uploadDriveParallel(ctx,p)}
  err=m.withRemote(ctx,name,func(r *Rclone)error{var e error;v,e=r.uploadPrepared(ctx,p);return e})
