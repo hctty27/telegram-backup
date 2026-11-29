@@ -34,7 +34,7 @@ type Media struct{
 type Chat struct{ID,Hash int64;Kind,Title string}
 func(s *Service)ImportChats(ctx context.Context,account int64)(int,error){
  count:=0
- err:=s.Authorized(ctx,account,func(ctx context.Context,c *gotd.Client)error{
+ err:=s.authorizedConcurrent(ctx,account,func(ctx context.Context,c *gotd.Client)error{
   return query.GetDialogs(c.API()).ForEach(ctx,func(ctx context.Context,e dialogs.Elem)error{
    if e.Deleted(){return nil}
    var ch Chat
@@ -134,7 +134,7 @@ type Page struct{Media []Media;First,Last int;Count int;Complete bool}
 // caller's durable transaction after every media record has been inserted.
 func(s *Service)ReadPage(ctx context.Context,account int64,peer tg.InputPeerClass,minID,before int)(Page,error){
  var p Page
- err:=s.Authorized(ctx,account,func(ctx context.Context,c *gotd.Client)error{
+ err:=s.authorizedConcurrent(ctx,account,func(ctx context.Context,c *gotd.Client)error{
   iter:=query.Messages(c.API()).GetHistory(peer).MinID(minID).OffsetID(before).BatchSize(100).Iter()
   for iter.Next(ctx){
    e:=iter.Value()
@@ -184,7 +184,7 @@ func(i fileRPCInvoker)Invoke(ctx context.Context,input bin.Encoder,output bin.De
 // Fetch resolves a fresh Telegram file reference for every attempt, rather
 // than persisting an expiring reference. Verify the media identity and size.
 func(s *Service)Fetch(ctx context.Context,account int64,peer tg.InputPeerClass,msgID int,key string,expected,offset int64,w io.Writer)error{
- return s.authorizedDownload(ctx,account,func(ctx context.Context,c *gotd.Client)error{
+ return s.authorizedConcurrent(ctx,account,func(ctx context.Context,c *gotd.Client)error{
   list,err:=query.Messages(c.API()).GetMessagesWithEntities(ctx,peer,msgID);if err!=nil{return withFetchPhase("message_lookup",err)}
   for _,e:=range list{
    m,loc,ok:=resolveMedia(e,key);if !ok||m.MessageID!=msgID||m.Key!=key||m.Size!=expected||!samePeer(peer,e.Peer){continue}
