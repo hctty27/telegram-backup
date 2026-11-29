@@ -81,6 +81,19 @@ func TestDurablePipeline(t *testing.T){
  if err=pool.QueryRow(ctx,"INSERT INTO storage_remotes(name,kind,config_ciphertext,enabled) VALUES($1,'test',decode('','hex'),true) RETURNING id",name).Scan(&remote);err!=nil{t.Fatal(err)}
  if _,err=pool.Exec(ctx,"INSERT INTO backup_policies(chat_id,remote_id,enabled,desired_state) VALUES($1,$2,true,'running')",chat,remote);err!=nil{t.Fatal(err)}
  if err=e.Schedule(ctx);err!=nil{t.Fatal(err)}
+ // Fill durable history backlog, then prove that a scan can defer without
+ // calling the source. The cursor must not move while capacity is exhausted.
+ if _,err=pool.Exec(ctx,`WITH inserted AS (
+  INSERT INTO messages(chat_id,telegram_message_id,sent_at) SELECT $1,n,now() FROM generate_series(1000,1499) n RETURNING id
+ ) INSERT INTO media_files(message_id,attachment_key,filename,expected_bytes)
+ SELECT id,'document:backpressure','fixture.bin',3 FROM inserted`,chat);err!=nil{t.Fatal(err)}
+ e.Telegram=rescanRaceSource{beforeReturn:func()error{t.Fatal("backpressured scan called Telegram");return nil}}
+ if err=e.Sync(ctx,queue.SyncArgs{ChatID:chat});err!=nil{t.Fatal(err)}
+ var held bool;var cursor int64
+ if err=pool.QueryRow(ctx,"SELECT history_backpressured,coalesce(history_before_id,0) FROM sync_checkpoints WHERE chat_id=$1",chat).Scan(&held,&cursor);err!=nil||!held||cursor!=0{t.Fatalf("backpressure: held=%v cursor=%d err=%v",held,cursor,err)}
+ if _,err=pool.Exec(ctx,`DELETE FROM media_files f USING messages m WHERE f.message_id=m.id AND m.chat_id=$1 AND m.telegram_message_id BETWEEN 1000 AND 1499`,chat);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"DELETE FROM messages WHERE chat_id=$1 AND telegram_message_id BETWEEN 1000 AND 1499",chat);err!=nil{t.Fatal(err)}
+ e.Telegram=sourceStub{}
  event:=tgservice.LiveEvent{AccountID:account,PeerKind:"chat",PeerID:100,Media:tgservice.Media{MessageID:42,Date:time.Unix(1700000000,0),Key:"document:123",Name:"test.mp4",MIME:"video/mp4",Size:3}}
  if err=e.IngestLive(ctx,event);err!=nil{t.Fatal(err)}
  if err=e.IngestLive(ctx,event);err!=nil{t.Fatal(err)}
