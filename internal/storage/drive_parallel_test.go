@@ -160,3 +160,61 @@ func TestNativeDriveLegacyTokenCompatibility(t *testing.T){
  raw,err=driveINI(cfg);if err!=nil{t.Fatal(err)}
  if _,err=parseDriveCredentials(cfg.Name,raw);err==nil{t.Fatal("invalid token type accepted")}
 }
+
+type memoryDriveSession struct{uri string; saves int; err error}
+func(s *memoryDriveSession)load(context.Context)(string,error){return s.uri,nil}
+func(s *memoryDriveSession)save(_ context.Context,uri string)error{if s.err!=nil{return s.err};s.uri=uri;s.saves++;return nil}
+
+func TestDriveResumeQueriesCommittedRange(t *testing.T){
+ ctx:=context.Background()
+ file:=filepath.Join(t.TempDir(),"media.bin")
+ if err:=os.WriteFile(file,[]byte("abcdef"),0600);err!=nil{t.Fatal(err)}
+ p,err:=prepareUpload(ctx,file,"drive","media.bin");if err!=nil{t.Fatal(err)}
+ store:=&memoryDriveSession{uri:"https://www.googleapis.com/upload/drive/v3/files?upload_id=prior"}
+ calls:=0
+ d:=newDriveHTTP(func(context.Context)(string,error){return "access",nil},nil)
+ d.client.Transport=driveRoundTripper(func(r *http.Request)(*http.Response,error){
+  calls++
+  if r.Method!="PUT"||r.URL.Query().Get("upload_id")!="prior"{return nil,errors.New("created new upload instead of resuming")}
+  if calls==1{
+   if r.ContentLength!=0||r.Header.Get("Content-Range")!="bytes */6"{return nil,errors.New("incorrect status probe")}
+   return driveResponse(308,http.Header{"Range":{"bytes=0-2"}},""),nil
+  }
+  data,err:=io.ReadAll(r.Body);if err!=nil{return nil,err}
+  if string(data)!="def"||r.Header.Get("Content-Range")!="bytes 3-5/6"{return nil,errors.New("incorrect resume offset")}
+  return driveResponse(200,nil,"{\"id\":\"file-id\"}"),nil
+ })
+ if f,err:=d.uploadResumable(ctx,"file-id","parent","media.bin",p,store);err!=nil||f.ID!="file-id"||calls!=2||store.saves!=0{t.Fatalf("resume failed: %v calls=%d saves=%d",err,calls,store.saves)}
+}
+func TestDriveExpiredSessionReusesObjectIDAndPersistsBeforeData(t *testing.T){
+ ctx:=context.Background()
+ file:=filepath.Join(t.TempDir(),"media.bin")
+ if err:=os.WriteFile(file,[]byte("abc"),0600);err!=nil{t.Fatal(err)}
+ p,err:=prepareUpload(ctx,file,"drive","media.bin");if err!=nil{t.Fatal(err)}
+ for _,fail:=range []bool{false,true}{
+  store:=&memoryDriveSession{uri:"https://www.googleapis.com/upload/drive/v3/files?upload_id=expired"}
+  if fail{store.err=errors.New("checkpoint unavailable")}
+  dataCalls:=0
+  d:=newDriveHTTP(func(context.Context)(string,error){return "access",nil},nil)
+  d.client.Transport=driveRoundTripper(func(r *http.Request)(*http.Response,error){
+   switch {
+   case r.Method=="PUT"&&r.URL.Query().Get("upload_id")=="expired":
+    return driveResponse(404,nil,""),nil
+   case r.Method=="GET"&&strings.HasSuffix(r.URL.Path,"/file-id"):
+    return driveResponse(404,nil,""),nil
+   case r.Method=="POST":
+    var v struct{ID string}
+    if err:=json.NewDecoder(r.Body).Decode(&v);err!=nil{return nil,err}
+    if v.ID!="file-id"{return nil,errors.New("object ID changed")}
+    return driveResponse(200,http.Header{"Location":{"https://www.googleapis.com/upload/drive/v3/files?upload_id=new"}},""),nil
+   case r.Method=="PUT"&&r.URL.Query().Get("upload_id")=="new":
+    dataCalls++
+    if store.saves!=1||!strings.HasSuffix(store.uri,"=new"){return nil,errors.New("data sent before checkpoint")}
+    return driveResponse(200,nil,"{\"id\":\"file-id\"}"),nil
+   default:return nil,errors.New("unexpected request")
+   }
+  })
+  _,err:=d.uploadResumable(ctx,"file-id","parent","media.bin",p,store)
+  if fail{if !errors.Is(err,store.err)||dataCalls!=0{t.Fatalf("unsafe failed checkpoint: %v calls=%d",err,dataCalls)}}else if err!=nil||dataCalls!=1{t.Fatalf("expired session restart failed: %v",err)}
+ }
+}
