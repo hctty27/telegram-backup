@@ -16,6 +16,10 @@ func TestProviderDiagnostics(t *testing.T) {
 		{"oauth2: cannot fetch token: invalid_grant", Authorization},
 		{"googleapi: Error 403: Storage quota exceeded, storageQuotaExceeded", QuotaExceeded},
 		{"googleapi: Error 403: Forbidden", ""},
+		{"googleapi: Error 503: Backend unavailable", NetworkFailure},
+		{"dial tcp 192.0.2.1:443: i/o timeout", NetworkFailure},
+		{"TLS handshake timeout", NetworkFailure},
+		{"file name contains timeout", ""},
 		{"unrelated path rateLimitExceeded", ""},
 	}
 	for _, tc := range cases {
@@ -23,7 +27,7 @@ func TestProviderDiagnostics(t *testing.T) {
 			t.Errorf("classification: got %q want %q", got, tc.code)
 		}
 	}
-	if cooldownFor(RateLimited) != time.Minute || cooldownFor(Authorization) != 15*time.Minute || cooldownFor(QuotaExceeded) != 15*time.Minute || cooldownFor("") != 0 {
+	if cooldownFor(RateLimited) != time.Minute || cooldownFor(NetworkFailure) != time.Minute || cooldownFor(Authorization) != 15*time.Minute || cooldownFor(QuotaExceeded) != 15*time.Minute || cooldownFor("") != 0 {
 		t.Fatal("unexpected cooldown policy")
 	}
 }
@@ -47,4 +51,14 @@ func TestProviderLogSafety(t *testing.T) {
 	if !errors.Is(w.failure(ctx, "upload failed"), context.Canceled) {
 		t.Fatal("cancellation must take precedence")
 	}
+}
+
+func TestNetworkFailureThreshold(t *testing.T) {
+	count := 0
+	for i := 1; i <= 3; i++ {
+		count = networkFailureCount(count, false)
+		if count != i { t.Fatalf("failure %d: count=%d", i, count) }
+	}
+	if networkFailureCount(count, false) != 3 { t.Fatal("counter must saturate") }
+	if networkFailureCount(0, true) != 3 { t.Fatal("failed recovery probe must reopen immediately") }
 }
