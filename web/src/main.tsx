@@ -86,6 +86,7 @@ function SystemSettings(){
  const d=q.data
  const sections=[
   {title:"传输与调度",items:[["下载并发",d?.download_workers,""],["上传并发",d?.upload_workers,""],["扫描并发",d?.scan_workers,""],["清理并发",d?.cleanup_workers,""],["调度间隔",d?.scheduler_interval_seconds," 秒"],["最大任务尝试次数",d?.max_attempts," 次"],["全局下载队列窗口",d?.download_window," 个"],["单群组下载窗口",d?.chat_download_window," 个"],["历史任务提权等待",d?.history_priority_age_seconds," 秒"]]},
+  {title:"故障与重试保护",items:[["单群组延迟下载上限",d?.chat_delayed_download_limit," 个"],["下载无进度超时",d?.download_idle_seconds," 秒"],["上传无进度超时",d?.upload_idle_seconds," 秒"]]},
   {title:"磁盘保护",items:[["缓存上限",d?bytes(Number(d.cache_bytes)):null,""],["最低保留空间",d?bytes(Number(d.reserve_bytes)):null,""],["已验证后才清理",d?.cleanup_verified_only===true?"开启":"—",""]]},
   {title:"历史扫描背压",items:[["高水位",d?.history_high_water," 个"],["低水位",d?.history_low_water," 个"]]}
  ]
