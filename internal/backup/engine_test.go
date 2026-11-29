@@ -113,10 +113,16 @@ func TestDurablePipeline(t *testing.T){
  if err=e.IngestLive(ctx,event);err!=nil{t.Fatal(err)}
  if err=e.Schedule(ctx);err!=nil{t.Fatal(err)}
  if err=e.Download(ctx,queue.DownloadArgs{MediaID:media});err==nil{t.Fatal("cancelled worker must return cancellation")}
+ if err=e.recordTransferFailure(ctx,media,"download",context.DeadlineExceeded);err==nil{t.Fatal("diagnostic returned success")}
+ var logged int
+ if err=pool.QueryRow(ctx,"SELECT count(*) FROM transfer_error_history WHERE media_id=$1",media).Scan(&logged);err!=nil||logged!=0{t.Fatalf("cancelled task recorded stale failure: %d %v",logged,err)}
  var cancelledAdmitted bool;var cancelledState string
  if err=pool.QueryRow(ctx,"SELECT download_enqueued,state FROM media_files WHERE id=$1",media).Scan(&cancelledAdmitted,&cancelledState);err!=nil||cancelledAdmitted||cancelledState!="discovered"{t.Fatalf("cancelled discovery advanced: %v %s %v",cancelledAdmitted,cancelledState,err)}
  stats,err:=e.ChatQueueStats(ctx,chat);if err!=nil||stats.Cancelled!=1||stats.WaitingDownload!=0||stats.PendingBytes!=0{t.Fatalf("cancelled stats: %+v %v",stats,err)}
  if _,err=pool.Exec(ctx,"UPDATE media_files SET cancelled_at=NULL WHERE id=$1",media);err!=nil{t.Fatal(err)}
+ if err=e.recordTransferFailure(ctx,media,"download",context.DeadlineExceeded);err==nil{t.Fatal("diagnostic returned success")}
+ var diagnostic string
+ if err=pool.QueryRow(ctx,"SELECT diagnostic FROM transfer_error_history WHERE media_id=$1 AND stage='download' ORDER BY id DESC LIMIT 1",media).Scan(&diagnostic);err!=nil||!strings.Contains(diagnostic,"TIMEOUT"){t.Fatalf("durable failure: %q %v",diagnostic,err)}
  if _,err=pool.Exec(ctx,"UPDATE backup_policies SET download_enabled=false,desired_state='legacy_partial' WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
  if err=e.Schedule(ctx);err!=nil{t.Fatal(err)}
  var admitted bool
@@ -142,6 +148,8 @@ func TestDurablePipeline(t *testing.T){
  if err=e.Cleanup(ctx,queue.CleanupArgs{MediaID:media});err!=nil{t.Fatal(err)}
  if _,err=os.Stat(local);!os.IsNotExist(err){t.Fatal("local file not removed after verification")}
  if err=pool.QueryRow(ctx,"SELECT state FROM media_files WHERE id=$1",media).Scan(&state);err!=nil||state!="completed"{t.Fatalf("cleanup: %s %v",state,err)}
+ if err=e.recordTransferFailure(ctx,media,"upload",context.DeadlineExceeded);err==nil{t.Fatal("diagnostic returned success")}
+ if err=pool.QueryRow(ctx,"SELECT count(*) FROM transfer_error_history WHERE media_id=$1",media).Scan(&logged);err!=nil||logged!=1{t.Fatalf("completed task recorded stale failure: %d %v",logged,err)}
  // Discover an album across two transactions and midnight, after labels change.
  album:=event;album.Media.MessageID=43;album.Media.GroupedID=900;album.Media.Date=time.Date(2026,11,28,15,59,59,0,time.UTC)
  if err=e.IngestLive(ctx,album);err!=nil{t.Fatal(err)}
