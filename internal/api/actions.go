@@ -338,7 +338,7 @@ func(a *Actions)Routes(r chi.Router){
    WHEN $2='cleanup_pending' THEN true
    WHEN $2 IN ('discovered','downloading','retry_wait') THEN
     (p.desired_state='running' OR (p.desired_state='legacy_partial' AND p.download_enabled))
-    AND c.enabled AND t.enabled AND t.flood_wait_until<=now() AND t.network_wait_until<=now()
+    AND c.enabled AND t.enabled AND NOT t.auth_required AND t.flood_wait_until<=now() AND t.network_wait_until<=now()
    WHEN $2 IN ('downloaded','uploading','verifying') THEN
     (p.desired_state='running' OR (p.desired_state='legacy_partial' AND p.upload_enabled))
     AND NOT EXISTS(SELECT 1 FROM media_replicas rp JOIN storage_remotes sr ON sr.id=rp.remote_id
