@@ -59,11 +59,13 @@ func(r *Rclone)UploadVerified(ctx context.Context,source,remote,key string)(Veri
  f,err:=os.Open(source);if err!=nil{return result,err}
  defer f.Close()
  st,err:=f.Stat();if err!=nil||!st.Mode().IsRegular(){return result,errors.New("source is not a regular file")}
+ monitor.SetPhase(ctx,monitor.Hashing)
  sha,md:=sha256.New(),md5.New()
  n,err:=io.Copy(io.MultiWriter(sha,md),f);if err!=nil||n!=st.Size(){return result,errors.New("cannot hash staged file")}
  if !filepath.IsAbs(source){return result,errors.New("absolute local source required")}
  localSHA:=hex.EncodeToString(sha.Sum(nil))
  localMD:=hex.EncodeToString(md.Sum(nil))
+ monitor.SetPhase(ctx,monitor.CheckingRemote)
  parent:=path.Dir(key)
  if parent=="."{parent=""}
  // Ensure the parent exists before listing; never interpret an arbitrary
@@ -80,11 +82,13 @@ func(r *Rclone)UploadVerified(ctx context.Context,source,remote,key string)(Veri
  if len(matches)>0{
   // Existing archive objects are read-only. Idempotent retry never copies
   // a file over an existing object, even with an older rclone binary.
+  monitor.SetPhase(ctx,monitor.Verifying)
   return r.verifyObject(ctx,dest,matches,n,localSHA,localMD)
  }
  // Source is immutable by contract during this operation. The fixed
  // rclone version supplies an additional guard between inventory and copy.
  // No high-level automatic copy retry: a job retry runs preflight again.
+ monitor.SetPhase(ctx,monitor.Uploading)
  copyCtx,watch:=monitor.WatchIdle(ctx,monitor.UploadIdleTimeout)
  cmd:=r.command(copyCtx,"copyto",source,dest,"--immutable","--checksum","--retries","1","--low-level-retries","10","--use-json-log","--stats","1s","--stats-log-level","NOTICE")
  logs:=&statsWriter{report:func(n int64){if n<=st.Size(){watch.Report(n)};monitor.Report(ctx,n)}}
@@ -92,6 +96,7 @@ func(r *Rclone)UploadVerified(ctx context.Context,source,remote,key string)(Veri
  err=cmd.Run()
  if err!=nil{err=logs.failure(copyCtx,"cloud upload failed")}
  if err=watch.Finish(copyCtx,err);err!=nil{return result,err}
+ monitor.SetPhase(ctx,monitor.Verifying)
  matches,err=r.inventory(ctx,remote,parent,path.Base(key))
  if err!=nil{return result,err}
  return r.verifyObject(ctx,dest,matches,n,localSHA,localMD)
