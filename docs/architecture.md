@@ -1,6 +1,6 @@
 # TelegramBackup 架构
 
-单进程模块化 Go 应用，内嵌 React 管理后台。PostgreSQL 持久化业务数据和 River 队列，gotd 管理 Telegram 客户端，rclone 提供 Google Drive 存储适配。生产环境无需 Python、Node.js 运行时或额外消息中间件。
+单进程模块化 Go 应用，内嵌 React 管理后台。PostgreSQL 持久化业务数据和 River 队列，gotd 管理 Telegram 客户端，原生 Google Drive API 提供并发上传，rclone 保留用于注册与连接检查。生产环境无需 Python、Node.js 运行时或额外消息中间件。
 
 ## 模块
 
@@ -9,7 +9,7 @@
 - internal/telegram：账号授权、加密会话、历史分页、常驻连接和差量状态。
 - internal/backup 与 internal/queue：历史与实时消息统一入库、幂等任务、下载、上传和清理。
 - internal/disk 与 internal/transfer：磁盘配额、容量预留、持久化断点、原子文件发布。
-- internal/storage：加密 Google Drive 配置、rclone 上传前冲突检查、上传后校验。
+- internal/storage：加密 Google Drive 配置、原生上传前冲突检查、上传后校验。
 - internal/api 与 web：Bearer 管理认证、REST、SSE 监控和内嵌 SPA。
 
 ## 一致性与安全
@@ -22,6 +22,6 @@
 
 ## 部署与容量
 
-单应用实例，默认下载缓存 10 GiB，最低剩余空间 5 GiB。队列并发受配置限制，同 Telegram 账号 RPC 串行，同云盘配置操作串行。禁止多个实例同时访问同一 staging 目录或数据库任务。使用独立数据库及专用云盘文件夹。
+单应用实例，默认下载缓存 10 GiB，最低剩余空间 5 GiB。队列并发受配置限制，同 Telegram 账号只保留一个常驻 Client；健康状态下媒体下载、历史分页和群组导入可共享该 Client 并发执行，下载受全局下载 Worker 数约束，账号内合计最多 18 个回调。任意控制请求仍独占执行；账号级共享退避停止新请求并取消同账号下载，网络冷却结束后首个请求独占探测。登录仍独占会话，同云盘上传数据并行，凭据刷新、目录解析和限流状态更新协调执行。禁止多个实例同时访问同一 staging 目录或数据库任务。使用独立数据库及专用云盘文件夹。
 
 详见 [运维与验收](operations.md)。
