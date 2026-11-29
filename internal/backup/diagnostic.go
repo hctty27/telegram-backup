@@ -112,9 +112,11 @@ func (e *Engine) recordTransferFailure(ctx context.Context, media int64, stage s
 	if !errors.Is(err, context.Canceled) {
 		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_, dbErr := e.Pool.Exec(recordCtx, `UPDATE media_files SET last_error=$2,updated_at=now(),
+		_, dbErr := e.Pool.Exec(recordCtx, `WITH updated AS (
+			UPDATE media_files SET last_error=$2,updated_at=now(),
 			state=CASE WHEN $3='download' AND state='downloading' THEN 'retry_wait' ELSE state END
-			WHERE id=$1 AND cancelled_at IS NULL AND state NOT IN ('completed','cleanup_pending','blocked')`,
+			WHERE id=$1 AND cancelled_at IS NULL AND state NOT IN ('completed','cleanup_pending','blocked') RETURNING id
+		) INSERT INTO transfer_error_history(media_id,stage,diagnostic) SELECT id,$3,$2 FROM updated`,
 			media, safe.Error(), stage)
 		if dbErr != nil {
 			// A failed diagnostic write must not turn a known cooldown into
