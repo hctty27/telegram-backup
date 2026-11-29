@@ -326,10 +326,46 @@ func(a *Actions)Routes(r chi.Router){
   if stopped{http.Error(w,"restart backup before retrying cancelled tasks",409);return}
   var state string;var cancelled,enqueued bool
   if err=tx.QueryRow(r.Context(),"SELECT state,cancelled_at IS NOT NULL,download_enqueued FROM media_files WHERE id=$1 FOR UPDATE",id).Scan(&state,&cancelled,&enqueued);err!=nil||state=="completed"||state=="blocked"{fail(w);return}
-  // Prevent retry of an earlier discarded job while a newer stage or
-  // retry is already active. The media lock serializes stage handoffs.
+  // A manual retry must respect the same provider and policy gates as a
+  // scheduled retry. Worker-side gates remain authoritative if state changes.
+  var allowed bool
+  err=tx.QueryRow(r.Context(),`SELECT CASE
+   WHEN $2='cleanup_pending' THEN true
+   WHEN $2 IN ('discovered','downloading','retry_wait') THEN
+    (p.desired_state='running' OR (p.desired_state='legacy_partial' AND p.download_enabled))
+    AND c.enabled AND t.enabled AND t.flood_wait_until<=now() AND t.network_wait_until<=now()
+   WHEN $2 IN ('downloaded','uploading','verifying') THEN
+    (p.desired_state='running' OR (p.desired_state='legacy_partial' AND p.upload_enabled))
+    AND NOT EXISTS(SELECT 1 FROM media_replicas rp JOIN storage_remotes sr ON sr.id=rp.remote_id
+     WHERE rp.media_id=$3 AND rp.state<>'verified' AND (NOT sr.enabled OR sr.cooldown_until>now()))
+   ELSE false END FROM backup_policies p JOIN telegram_chats c ON c.id=p.chat_id
+   JOIN telegram_accounts t ON t.id=c.account_id WHERE p.chat_id=$1`,chatID,state,id).Scan(&allowed)
+  if err!=nil{fail(w);return}
+  if !allowed{http.Error(w,"retry blocked by backup policy or provider cooldown",409);return}
+  // Never recreate work while an active job exists. A single delayed job
+  // can be promoted through River's transactional retry API, preserving ID.
   active,err:=activeMediaJob(r.Context(),tx,id);if err!=nil{fail(w);return}
-  if active{http.Error(w,"task still active",409);return}
+  if active{
+   if cancelled{http.Error(w,"task still active",409);return}
+   var jobID int64
+   err=tx.QueryRow(r.Context(),`SELECT j.id FROM river_job j WHERE
+    j.state IN ('retryable','scheduled') AND j.attempted_at IS NOT NULL AND j.scheduled_at>now()
+    AND ((j.kind='media_download' AND j.args->>'media_id'=$1::bigint::text AND $2 IN ('discovered','downloading','retry_wait'))
+    OR (j.kind='media_upload' AND $2 IN ('downloaded','uploading','verifying') AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.state<>'verified' AND p.id::text=j.args->>'replica_id'))
+    OR (j.kind='media_cleanup' AND $2='cleanup_pending' AND j.args->>'media_id'=$1::bigint::text))
+    ORDER BY j.id LIMIT 1 FOR UPDATE OF j`,id,state).Scan(&jobID)
+   if errors.Is(err,pgx.ErrNoRows){http.Error(w,"task still active",409);return}
+   if err!=nil{fail(w);return}
+   var count int
+   err=tx.QueryRow(r.Context(),`SELECT count(*) FROM river_job j WHERE j.state IN ('available','pending','running','retryable','scheduled')
+    AND ((j.kind IN ('media_download','media_cleanup') AND j.args->>'media_id'=$1::bigint::text)
+    OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id')))`,id).Scan(&count)
+   if err!=nil{fail(w);return}
+   if count!=1{http.Error(w,"multiple active stages; wait for automatic retry",409);return}
+   if _,err=a.Engine.Jobs.JobRetryTx(r.Context(),tx,jobID);err!=nil{fail(w);return}
+   if tx.Commit(r.Context())!=nil{fail(w);return}
+   reply(w,map[string]bool{"ok":true});return
+  }
   if cancelled&&!enqueued&&state=="discovered"{
    if _,err=tx.Exec(r.Context(),"UPDATE media_files SET cancelled_at=NULL,updated_at=now() WHERE id=$1",id);err!=nil{fail(w);return}
    if tx.Commit(r.Context())!=nil{fail(w);return};reply(w,map[string]bool{"ok":true});return
@@ -371,6 +407,18 @@ func(a *Actions)Routes(r chi.Router){
   if _,err=a.Engine.Jobs.JobRetryTx(r.Context(),tx,jobID);err!=nil{fail(w);return}
   if cancelled{if _,err=tx.Exec(r.Context(),"UPDATE media_files SET cancelled_at=NULL,updated_at=now() WHERE id=$1",id);err!=nil{fail(w);return}}
   if tx.Commit(r.Context())!=nil{fail(w);return};reply(w,map[string]bool{"ok":true})
+ })
+ r.Get("/tasks/{id}/errors",func(w http.ResponseWriter,r *http.Request){
+  id,err:=idParam(r);if err!=nil{fail(w);return}
+  ctx,cancel:=context.WithTimeout(r.Context(),5*time.Second);defer cancel()
+  var raw []byte
+  err=a.Pool.QueryRow(ctx,`SELECT coalesce(json_agg(x ORDER BY x.id DESC),'[]'::json) FROM
+   (SELECT id,stage,diagnostic,created_at FROM transfer_error_history WHERE media_id=$1
+    AND created_at>=now()-interval '30 days' ORDER BY id DESC LIMIT 50) x`,id).Scan(&raw)
+  if err!=nil{http.Error(w,"error history unavailable",503);return}
+  w.Header().Set("Content-Type","application/json")
+  w.Header().Set("Cache-Control","no-store")
+  _,_=w.Write(raw)
  })
  r.Get("/capabilities",func(w http.ResponseWriter,r *http.Request){reply(w,map[string]any{"workers_enabled":true,"sync_mode":"realtime+polling","storage_config":"encrypted Drive OAuth token","google_oauth":a.OAuth!=nil})})
 }
