@@ -143,9 +143,10 @@ func(s *Service)Authorized(ctx context.Context,id int64,fn func(context.Context,
   return fn(ctx,c)
  })
 }
-// authorizedDownload permits only media fetches to share the resident client.
-// The non-resident fallback retains exclusive session ownership.
-func(s *Service)authorizedDownload(ctx context.Context,id int64,fn func(context.Context,*gotd.Client)error)error{
+// authorizedConcurrent permits audited independent RPC operations (media
+// fetch, history pagination and chat import) to share a resident client.
+// Login and arbitrary Authorized callbacks retain exclusive ownership.
+func(s *Service)authorizedConcurrent(ctx context.Context,id int64,fn func(context.Context,*gotd.Client)error)error{
  if s.Residents!=nil{return s.Residents.do(ctx,id,true,fn)}
  return s.Authorized(ctx,id,fn)
 }

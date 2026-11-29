@@ -5,19 +5,20 @@ import (
  "sync"
 )
 
-// River limits all download workers to at most 16. This extra per-resident
-// bound prevents an unbounded number of callbacks if another caller is added.
-const residentDownloadLimit = 16
+// Reserve room for the single history worker and chat import in addition
+// to the global maximum of 16 download workers. River still limits actual
+// file downloads; this is a separate per-resident total callback bound.
+const residentConcurrentLimit = 18
 
-// serveRequests runs media callbacks concurrently on one live client.
-// Non-media operations (including scans) remain exclusive. The caller owns
+// serveRequests runs audited independent callbacks concurrently on one live
+// client. Arbitrary control callbacks and recovery probes remain exclusive. The caller owns
 // life and must cancel it to interrupt operations on account loss or shutdown.
 // Accepted requests always receive exactly one result, and the client cannot
 // close until all accepted callbacks have released their writers.
 func serveRequests(life context.Context, requests <-chan request, canParallel func(context.Context)bool, execute func(request)error)error {
  var wg sync.WaitGroup
  defer wg.Wait()
- finished:=make(chan struct{},residentDownloadLimit)
+ finished:=make(chan struct{},residentConcurrentLimit)
  active:=0
  outer:
  for {
@@ -27,7 +28,7 @@ func serveRequests(life context.Context, requests <-chan request, canParallel fu
   case req:=<-requests:
    parallel:=req.parallel&&canParallel(req.ctx)
    limit:=1
-   if parallel{limit=residentDownloadLimit}
+   if parallel{limit=residentConcurrentLimit}
    for active>=limit {
     select{
     case <-finished:active--
