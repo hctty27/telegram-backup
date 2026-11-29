@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gotd/td/tgerr"
+	"github.com/hctty27/telegram-backup/internal/storage"
 	tgservice "github.com/hctty27/telegram-backup/internal/telegram"
 	"github.com/riverqueue/river"
 )
@@ -18,6 +19,14 @@ import (
 // transferDiagnostic is safe to persist and display. Never interpolate arbitrary
 // SDK errors, URLs, paths, credentials or RPC messages into its text.
 func transferDiagnostic(err error) string {
+	var cloudBackoff *storage.BackoffError
+	if errors.As(err, &cloudBackoff) {
+		return fmt.Sprintf("%s: wait %s", cloudBackoff.Code, cloudBackoff.Wait)
+	}
+	var cloudFault *storage.ProviderError
+	if errors.As(err, &cloudFault) {
+		return string(cloudFault.Code)
+	}
 	var backoff *tgservice.BackoffError
 	if errors.As(err, &backoff) {
 		return fmt.Sprintf("TELEGRAM_RATE_LIMIT: wait %s", backoff.Wait)
@@ -111,6 +120,8 @@ func (e *Engine) recordTransferFailure(ctx context.Context, media int64, stage s
 			if errors.As(err, &backoff) {
 				return river.JobSnooze(backoff.Wait)
 			}
+			var cloudBackoff *storage.BackoffError
+			if errors.As(err, &cloudBackoff) { return river.JobSnooze(cloudBackoff.Wait) }
 			return diagnosticError{message: safe.Error() + "; could not persist diagnostic", cause: err}
 		}
 	}
@@ -118,5 +129,7 @@ func (e *Engine) recordTransferFailure(ctx context.Context, media int64, stage s
 	if errors.As(err, &backoff) {
 		return river.JobSnooze(backoff.Wait)
 	}
+	var cloudBackoff *storage.BackoffError
+	if errors.As(err, &cloudBackoff) { return river.JobSnooze(cloudBackoff.Wait) }
 	return safe
 }
