@@ -4,7 +4,9 @@ import(
  "context"
  "errors"
  "fmt"
+ "net"
  "sync"
+ "syscall"
  "time"
  "github.com/gotd/td/tgerr"
 
@@ -14,8 +16,8 @@ import(
  "github.com/jackc/pgx/v5/pgxpool"
 )
 
-type BackoffError struct{ Wait time.Duration }
-func(e *BackoffError)Error()string{return "Telegram rate limit active"}
+type BackoffError struct{ Wait time.Duration; Network bool }
+func(e *BackoffError)Error()string{if e.Network{return "Telegram network cooldown active"};return "Telegram rate limit active"}
 
 type Service struct{
  Pool *pgxpool.Pool
@@ -51,8 +53,9 @@ func(s *Service)Run(ctx context.Context,id int64,updates gotd.UpdateHandler,fn f
  var appID int
  var enc []byte
  var waitSeconds float64
- if err:=s.Pool.QueryRow(ctx,"SELECT api_id,api_hash_ciphertext,CASE WHEN flood_wait_until>now() THEN extract(epoch FROM flood_wait_until-now())::float8 ELSE 0 END FROM telegram_accounts WHERE id=$1",id).Scan(&appID,&enc,&waitSeconds);err!=nil{return err}
- if waitSeconds>0{return &BackoffError{Wait:time.Duration(waitSeconds*float64(time.Second))+time.Second}}
+ var network bool
+ if err:=s.Pool.QueryRow(ctx,"SELECT api_id,api_hash_ciphertext,CASE WHEN greatest(flood_wait_until,network_wait_until)>now() THEN extract(epoch FROM greatest(flood_wait_until,network_wait_until)-now())::float8 ELSE 0 END,network_wait_until>flood_wait_until FROM telegram_accounts WHERE id=$1",id).Scan(&appID,&enc,&waitSeconds,&network);err!=nil{return err}
+ if waitSeconds>0{return &BackoffError{Wait:time.Duration(waitSeconds*float64(time.Second))+time.Second,Network:network}}
  secret,err:=s.Box.Open(fmt.Sprintf("telegram-api:%d:v1",id),enc);if err!=nil{return err}
  defer clear(secret)
  client:=gotd.NewClient(appID,string(secret),gotd.Options{UpdateHandler:updates,NoUpdates:updates==nil,SessionStorage:&SessionStore{Pool:s.Pool,Box:s.Box,AccountID:id}})
@@ -61,18 +64,53 @@ func(s *Service)Run(ctx context.Context,id int64,updates gotd.UpdateHandler,fn f
 }
 func(s *Service)checkBackoff(ctx context.Context,id int64)error{
  var seconds float64
- if err:=s.Pool.QueryRow(ctx,"SELECT CASE WHEN flood_wait_until>now() THEN extract(epoch FROM flood_wait_until-now())::float8 ELSE 0 END FROM telegram_accounts WHERE id=$1 AND enabled",id).Scan(&seconds);err!=nil{return err}
- if seconds>0{return &BackoffError{Wait:time.Duration(seconds*float64(time.Second))+time.Second}}
+ var network bool
+ if err:=s.Pool.QueryRow(ctx,"SELECT CASE WHEN greatest(flood_wait_until,network_wait_until)>now() THEN extract(epoch FROM greatest(flood_wait_until,network_wait_until)-now())::float8 ELSE 0 END,network_wait_until>flood_wait_until FROM telegram_accounts WHERE id=$1 AND enabled",id).Scan(&seconds,&network);err!=nil{return err}
+ if seconds>0{return &BackoffError{Wait:time.Duration(seconds*float64(time.Second))+time.Second,Network:network}}
  return nil
 }
 func(s *Service)recordBackoff(id int64,err error)error{
- if wait,ok:=tgerr.AsFloodWait(err);ok{
+ var existing *BackoffError
+ if errors.As(err,&existing){return err}
+ wait,ok:=tgerr.AsFloodWait(err)
+ if !ok{if rpc,found:=tgerr.As(err);found&&rpc.Type=="FLOOD_PREMIUM_WAIT"&&rpc.Argument>0{wait=time.Duration(rpc.Argument)*time.Second;ok=true}}
+ if ok{
   wait=max(wait,time.Second)+time.Second
   save,cancel:=context.WithTimeout(context.Background(),3*time.Second);defer cancel()
   if _,dbErr:=s.Pool.Exec(save,"UPDATE telegram_accounts SET flood_wait_until=greatest(flood_wait_until,now()+make_interval(secs=>$2)) WHERE id=$1",id,wait.Seconds());dbErr!=nil{return dbErr}
   return &BackoffError{Wait:wait}
  }
+ if errors.Is(err,context.Canceled){return err}
+ save,cancel:=context.WithTimeout(context.Background(),3*time.Second);defer cancel()
+ if sharedNetworkFailure(err){
+  // Account operations are serialized by the client owner. A typed network
+  // failure during recovery immediately reopens the circuit.
+  var seconds float64
+  dbErr:=s.Pool.QueryRow(save,`UPDATE telegram_accounts SET
+   network_failures=CASE WHEN network_wait_until>'-infinity'::timestamptz THEN 3 ELSE least(3,network_failures+1) END,
+   network_wait_until=CASE WHEN network_wait_until>'-infinity'::timestamptz OR network_failures>=2 THEN greatest(network_wait_until,now()+interval '60 seconds') ELSE network_wait_until END
+   WHERE id=$1 RETURNING CASE WHEN network_wait_until>now() THEN extract(epoch FROM network_wait_until-now())::float8 ELSE 0 END`,id).Scan(&seconds)
+  if dbErr!=nil{return dbErr}
+  if seconds>0{return &BackoffError{Wait:time.Duration(seconds*float64(time.Second))+time.Second,Network:true}}
+ }else if err==nil{
+  if _,dbErr:=s.Pool.Exec(save,"UPDATE telegram_accounts SET network_failures=0,network_wait_until='-infinity' WHERE id=$1 AND network_wait_until<=now() AND (network_failures<>0 OR network_wait_until>'-infinity')",id);dbErr!=nil{return dbErr}
+ }else{
+  // Non-network errors break the consecutive-failure sequence without
+  // prematurely clearing an existing cooldown.
+  if _,dbErr:=s.Pool.Exec(save,"UPDATE telegram_accounts SET network_failures=0 WHERE id=$1 AND network_wait_until='-infinity' AND network_failures<>0",id);dbErr!=nil{return dbErr}
+ }
  return err
+}
+
+// Only transport-typed failures count towards the shared circuit. A media
+// lookup failure, local I/O error or generic task timeout is not sufficient.
+func sharedNetworkFailure(err error)bool{
+ if err==nil||errors.Is(err,context.Canceled){return false}
+ var dns *net.DNSError
+ if errors.As(err,&dns){return true}
+ var op *net.OpError
+ if errors.As(err,&op){return op.Timeout()||errors.Is(op,syscall.ECONNRESET)||errors.Is(op,syscall.ECONNREFUSED)||errors.Is(op,syscall.ENETUNREACH)||errors.Is(op,syscall.EHOSTUNREACH)||errors.Is(op,syscall.EPIPE)}
+ return false
 }
 func(s *Service)Authorized(ctx context.Context,id int64,fn func(context.Context,*gotd.Client)error)error{
  if s.Residents!=nil{return s.Residents.Do(ctx,id,fn)}
