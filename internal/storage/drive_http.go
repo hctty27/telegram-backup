@@ -7,6 +7,7 @@ import (
  "encoding/hex"
  "mime"
  "path"
+ "regexp"
  "encoding/json"
  "errors"
  "fmt"
@@ -138,7 +139,8 @@ func(d *driveHTTP)find(ctx context.Context,parent,name string)([]driveObject,err
  }
  return nil,errors.New("Drive search pagination exceeded limit")
 }
-func validDriveID(id string)bool{return len(id)>0&&len(id)<=256&&safeCredential.MatchString(id)}
+var driveIDPattern=regexp.MustCompile("^[A-Za-z0-9_-]{1,256}$")
+func validDriveID(id string)bool{return driveIDPattern.MatchString(id)}
 func(d *driveHTTP)generateID(ctx context.Context)(string,error){
  var v struct{IDs []string}
  if err:=d.json(ctx,"GET",driveAPI+"files/generateIds?count=1&space=drive&type=files",nil,&v,200);err!=nil{return "",err}
