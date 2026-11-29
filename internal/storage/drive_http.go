@@ -166,7 +166,14 @@ func(d *driveHTTP)createFolder(ctx context.Context,id,parent,name string)(driveO
 // allocated before this method is called. On ambiguous errors the next
 // attempt must check the existing object and reuse this ID, never generate
 // a replacement. Session URIs never appear in error text.
+type driveSessionStore interface{
+ load(context.Context)(string,error)
+ save(context.Context,string)error
+}
 func(d *driveHTTP)upload(ctx context.Context,id,parent,name string,p preparedUpload)(driveObject,error){
+ return d.uploadResumable(ctx,id,parent,name,p,nil)
+}
+func(d *driveHTTP)uploadResumable(ctx context.Context,id,parent,name string,p preparedUpload,store driveSessionStore)(driveObject,error){
  var f driveObject
  if !validDriveID(id)||!validDriveID(parent)||p.bytes<=0{return f,errors.New("invalid Drive upload intent")}
  if err:=p.validateSource();err!=nil{return f,err}
@@ -177,16 +184,51 @@ func(d *driveHTTP)upload(ctx context.Context,id,parent,name string,p preparedUpl
  if err!=nil{return f,errors.New("invalid Drive upload metadata")}
  h:=http.Header{"Content-Type":{"application/json; charset=UTF-8"},"X-Upload-Content-Type":{contentType},"X-Upload-Content-Length":{strconv.FormatInt(p.bytes,10)}}
  initURL:=driveUploadAPI+"?uploadType=resumable&supportsAllDrives=true&fields="+url.QueryEscape(driveFields)
- res,err:=d.request(ctx,"POST",initURL,false,h,bytes.NewReader(raw),int64(len(raw)),200,201)
- if driveStatus(err,409){return d.get(ctx,id)}
- if err!=nil{return f,err}
- session:=res.Header.Get("Location");res.Body.Close()
- if !safeDriveURL(session,true){return f,errors.New("invalid Drive upload session")}
- for offset:=int64(0);offset<p.bytes;{
+ var session string
+ var offset int64
+ if store!=nil{
+  session,err=store.load(ctx);if err!=nil{return f,err}
+ }
+ if session!=""{
+  if !safeDriveURL(session,true){return f,errors.New("invalid stored Drive upload session")}
+  status,err:=d.request(ctx,"PUT",session,true,http.Header{"Content-Range":{fmt.Sprintf("bytes */%d",p.bytes)}},nil,0,200,201,308,404)
+  if err!=nil{return f,err}
+  switch status.StatusCode{
+  case 200,201:
+   if err=driveJSON(status,&f);err!=nil{return f,err}
+   if f.ID!=id{return f,errors.New("unexpected resumed Drive ID")}
+   return f,nil
+  case 308:
+   header:=status.Header.Get("Range");status.Body.Close()
+   if header!=""{
+    offset,err=parseDriveRange(header,0,p.bytes)
+    if err!=nil{return f,err}
+    if offset==p.bytes{return f,errors.New("Drive did not finalize complete upload")}
+   }
+  case 404:
+   status.Body.Close();session=""
+   // The original create might have completed. Never allocate another ID.
+   existing,e:=d.get(ctx,id)
+   if e==nil{return existing,nil}
+   if !driveStatus(e,404){return f,e}
+  }
+ }
+ if session==""{
+  res,err:=d.request(ctx,"POST",initURL,false,h,bytes.NewReader(raw),int64(len(raw)),200,201)
+  if driveStatus(err,409){return d.get(ctx,id)}
+  if err!=nil{return f,err}
+  session=res.Header.Get("Location");res.Body.Close()
+  if !safeDriveURL(session,true){return f,errors.New("invalid Drive upload session")}
+  // Persist before the first byte. A failed checkpoint must not send data.
+  if store!=nil{if err=store.save(ctx,session);err!=nil{return f,err}}
+ }
+ monitor.Report(ctx,offset)
+ monitor.SetPhase(ctx,monitor.Uploading)
+ for ;offset<p.bytes;{
   end:=min(offset+driveChunkSize,p.bytes)
   n:=end-offset
   h:=http.Header{"Content-Type":{contentType},"Content-Range":{fmt.Sprintf("bytes %d-%d/%d",offset,end-1,p.bytes)}}
-  res,err=d.request(ctx,"PUT",session,true,h,io.NewSectionReader(src,offset,n),n,200,201,308)
+  res,err:=d.request(ctx,"PUT",session,true,h,io.NewSectionReader(src,offset,n),n,200,201,308)
   if err!=nil{return f,err}
   if res.StatusCode==308{
    received,e:=parseDriveRange(res.Header.Get("Range"),offset,end);res.Body.Close()
