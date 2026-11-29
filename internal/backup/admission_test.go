@@ -55,6 +55,16 @@ func TestFairAdmissionDatabase(t *testing.T){
  if err=e.admit(ctx,tx);err!=nil{t.Fatal(err)}
  if err=tx.QueryRow(ctx,`SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE c.account_id=$1 AND f.download_enqueued`,account).Scan(&duringCooldown);err!=nil||duringCooldown!=0{t.Fatalf("admitted during authorization gate=%d: %v",duringCooldown,err)}
  if _,err=tx.Exec(ctx,"UPDATE telegram_accounts SET auth_required=false WHERE id=$1",account);err!=nil{t.Fatal(err)}
+ if _,err=tx.Exec(ctx,"UPDATE storage_remotes SET cooldown_until=now()+interval '1 minute',cooldown_code='DRIVE_NETWORK' WHERE id=$1",remote);err!=nil{t.Fatal(err)}
+ if err=e.admit(ctx,tx);err!=nil{t.Fatal(err)}
+ if err=tx.QueryRow(ctx,`SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE c.account_id=$1 AND f.download_enqueued`,account).Scan(&duringCooldown);err!=nil||duringCooldown!=0{t.Fatalf("admitted during destination cooldown=%d: %v",duringCooldown,err)}
+ if _,err=tx.Exec(ctx,"UPDATE storage_remotes SET cooldown_until='-infinity',cooldown_code='' WHERE id=$1",remote);err!=nil{t.Fatal(err)}
+ // All three chats share one recovery admission slot.
+ if _,err=tx.Exec(ctx,"UPDATE telegram_accounts SET network_wait_until=now()-interval '1 second',network_failures=3,network_backoff_level=2 WHERE id=$1",account);err!=nil{t.Fatal(err)}
+ if err=e.admit(ctx,tx);err!=nil{t.Fatal(err)}
+ if err=e.admit(ctx,tx);err!=nil{t.Fatal(err)}
+ if err=tx.QueryRow(ctx,`SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE c.account_id=$1 AND f.download_enqueued`,account).Scan(&duringCooldown);err!=nil||duringCooldown!=1{t.Fatalf("recovery admission=%d want 1: %v",duringCooldown,err)}
+ if _,err=tx.Exec(ctx,"UPDATE telegram_accounts SET network_wait_until='-infinity',network_failures=0,network_backoff_level=0 WHERE id=$1",account);err!=nil{t.Fatal(err)}
  if err=e.admit(ctx,tx);err!=nil{t.Fatal(err)}
  // Interleaving gives one slot to each group before the fourth slot
  // goes to the first group's second candidate.
