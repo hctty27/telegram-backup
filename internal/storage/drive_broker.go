@@ -31,7 +31,7 @@ func(m *Managed)driveCredentialsLocked(ctx context.Context,name string,s driveRe
  var c driveCredentials
  plain,err:=m.Box.Open(purpose(name),s.encrypted);if err!=nil{return c,errors.New("could not open managed Drive credentials")};defer clear(plain)
  c,err=parseDriveCredentials(name,plain);if err!=nil{return c,err}
- if c.fresh(time.Now()){return c,nil}
+ if c.fresh(time.Now())&&s.code!=string(Authorization){return c,nil}
  client:=&http.Client{Timeout:15*time.Second,CheckRedirect:func(*http.Request,[]*http.Request)error{return http.ErrUseLastResponse}}
  c,err=refreshDriveToken(ctx,client,c,time.Now())
  if err!=nil{return c,err}
