@@ -10,10 +10,28 @@ import (
  "time"
 )
 
+// Phase describes the current in-process step, not the durable River state.
+type Phase string
+const (
+ Preparing Phase = "preparing"
+ WaitingTelegram Phase = "waiting_telegram"
+ MessageLookup Phase = "message_lookup"
+ ConnectingDC Phase = "connecting_dc"
+ Downloading Phase = "downloading"
+ WaitingStorage Phase = "waiting_storage"
+ Hashing Phase = "hashing"
+ CheckingRemote Phase = "checking_remote"
+ Uploading Phase = "uploading"
+ Verifying Phase = "verifying"
+ Finalizing Phase = "finalizing"
+)
+func moving(phase Phase)bool{return phase==Downloading||phase==Uploading}
 type Progress struct {
  ID string `json:"id"`
  MediaID int64 `json:"media_id,string"`
  Stage string `json:"stage"`
+ Phase Phase `json:"phase"`
+ PhaseSince time.Time `json:"phase_since"`
  Bytes int64 `json:"bytes"`
  Total int64 `json:"total"`
  Speed float64 `json:"speed"`
@@ -25,12 +43,14 @@ type Tracker struct{
 }
 func New()*Tracker{return &Tracker{active:make(map[string]*Progress)}}
 type key struct{}
+type callbacks struct{report func(int64);phase func(Phase)}
 
 // Begin associates a report callback with this operation only. End removes
 // only its own record, even if the same job is restarted.
 func(t *Tracker)Begin(ctx context.Context,id string,mediaID int64,stage string,total int64)(context.Context,func()){
  if t==nil{return ctx,func(){}}
- p:=&Progress{ID:id,MediaID:mediaID,Stage:stage,Total:total,Updated:time.Now()}
+ now:=time.Now()
+ p:=&Progress{ID:id,MediaID:mediaID,Stage:stage,Total:total,Phase:Preparing,PhaseSince:now,Updated:now}
  t.mu.Lock();t.active[id]=p;t.mu.Unlock()
  report:=func(n int64){
   t.mu.Lock();defer t.mu.Unlock()
@@ -40,16 +60,26 @@ func(t *Tracker)Begin(ctx context.Context,id string,mediaID int64,stage string,t
   if n==p.Bytes&&elapsed<1{return}
   if elapsed<0.5&&n!=p.Total&&n>=p.Bytes&&p.Bytes!=0{return}
   p.Speed=0
-  if elapsed>0&&n>=p.Bytes{p.Speed=float64(n-p.Bytes)/elapsed}
+  if moving(p.Phase)&&elapsed>0&&n>p.Bytes{p.Speed=float64(n-p.Bytes)/elapsed}
   p.Bytes=n;p.Updated=now
  }
- return context.WithValue(ctx,key{},report),func(){
+ phase:=func(next Phase){
+  switch next{case Preparing,WaitingTelegram,MessageLookup,ConnectingDC,Downloading,WaitingStorage,Hashing,CheckingRemote,Uploading,Verifying,Finalizing:default:return}
+  t.mu.Lock();defer t.mu.Unlock()
+  if t.active[id]!=p||p.Phase==next{return}
+  now:=time.Now()
+  p.Phase=next;p.PhaseSince=now;p.Speed=0;p.Updated=now
+ }
+ return context.WithValue(ctx,key{},callbacks{report:report,phase:phase}),func(){
   t.mu.Lock();defer t.mu.Unlock()
   if t.active[id]==p{delete(t.active,id)}
  }
 }
 func Report(ctx context.Context,n int64){
- if f,ok:=ctx.Value(key{}).(func(int64));ok{f(n)}
+ if c,ok:=ctx.Value(key{}).(callbacks);ok{c.report(n)}
+}
+func SetPhase(ctx context.Context,phase Phase){
+ if c,ok:=ctx.Value(key{}).(callbacks);ok{c.phase(phase)}
 }
 func(t *Tracker)Snapshot()[]Progress{
  out:=[]Progress{}
