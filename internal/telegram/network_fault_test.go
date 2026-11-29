@@ -8,6 +8,8 @@ import (
 	"os"
 	"syscall"
 	"testing"
+
+	"github.com/gotd/td/tgerr"
 )
 
 func TestSharedNetworkFailure(t *testing.T) {
@@ -33,4 +35,15 @@ func TestSharedNetworkFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAuthorizationLost(t *testing.T) {
+	for _,name:=range []string{"AUTH_KEY_UNREGISTERED","AUTH_KEY_INVALID","AUTH_KEY_DUPLICATED","SESSION_REVOKED","SESSION_EXPIRED","USER_DEACTIVATED"} {
+		if !authorizationLost(fmt.Errorf("wrapped: %w",tgerr.New(401,name))){t.Fatalf("not classified: %s",name)}
+	}
+	for _,err:=range []error{nil,context.Canceled,tgerr.New(400,"FILE_REFERENCE_EXPIRED"),tgerr.New(403,"CHANNEL_PRIVATE"),tgerr.New(420,"FLOOD_WAIT_60"),tgerr.New(400,"SESSION_PASSWORD_NEEDED")} {
+		if authorizationLost(err){t.Fatalf("incorrect account-wide authorization gate: %v",err)}
+	}
+	if !authorizationLost(errAuthorizationRequired){t.Fatal("unauthorized account not classified")}
+	if e:=authBackoff();!e.Auth||e.Network||e.Wait<=0{t.Fatal("invalid auth backoff")}
 }
