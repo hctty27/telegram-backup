@@ -98,7 +98,7 @@ func(r *Residents)run(ctx context.Context,id int64,c *resident){
  gaps:=updates.New(updates.Config{Handler:d,Storage:store,AccessHasher:store,UserAccessHasher:store,StopOnApplyError:true,BeforeRun:updates.BeforeRunBuffer,MaxChannelDifferenceConcurrency:2,OnTooLong:rescan,OnLoadUserStateFailed:rescan,OnChannelTooLong:func(int64){rescan()},OnLoadChannelStateFailed:func(int64){rescan()}})
  err:=r.service.Run(ctx,id,gaps,func(life context.Context,client *gotd.Client)(result error){
   status,err:=client.Auth().Status(life);if err!=nil{return err}
-  if !status.Authorized{return errors.New("Telegram account not authorized")}
+  if !status.Authorized{return errAuthorizationRequired}
   self,err:=client.Self(life);if err!=nil{return err}
   var expected int64
   if err=r.service.Pool.QueryRow(life,"SELECT telegram_user_id FROM telegram_accounts WHERE id=$1 AND enabled",id).Scan(&expected);err!=nil{return err}
@@ -125,7 +125,7 @@ func(r *Residents)run(ctx context.Context,id int64,c *resident){
 // Reconcile periodically starts listeners for enabled accounts, even if no
 // backup task is currently running. Failed clients retry on the next tick.
 func(r *Residents)Reconcile(ctx context.Context)error{
- rows,err:=r.service.Pool.Query(ctx,"SELECT id FROM telegram_accounts WHERE enabled AND flood_wait_until<=now() AND network_wait_until<=now()");if err!=nil{return err}
+ rows,err:=r.service.Pool.Query(ctx,"SELECT id FROM telegram_accounts WHERE enabled AND NOT auth_required AND flood_wait_until<=now() AND network_wait_until<=now()");if err!=nil{return err}
  ids:=map[int64]bool{}
  for rows.Next(){var id int64;if err=rows.Scan(&id);err!=nil{rows.Close();return err};ids[id]=true}
  err=rows.Err();rows.Close();if err!=nil{return err}
