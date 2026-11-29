@@ -66,6 +66,7 @@ func prepareUpload(ctx context.Context,source,remote,key string)(preparedUpload,
  f,err:=os.Open(source);if err!=nil{return p,err}
  defer f.Close()
  st,err:=f.Stat();if err!=nil||!st.Mode().IsRegular(){return p,errors.New("source is not a regular file")}
+ monitor.SetPhase(ctx,monitor.Hashing)
  sha,md:=sha256.New(),md5.New()
  n,err:=io.Copy(io.MultiWriter(sha,md),&contextReader{ctx:ctx,r:f});if err!=nil{
   if ctx.Err()!=nil{return p,ctx.Err()}
