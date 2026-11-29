@@ -13,6 +13,13 @@ import (
  "github.com/riverqueue/river/riverdriver/riverpgxv5"
 )
 
+const (
+ SyncWorkers=1
+ DownloadWorkers=2
+ UploadWorkers=2
+ CleanupWorkers=1
+ MaxAttempts=10
+)
 type SyncArgs struct{ChatID int64 `json:"chat_id"`}
 func(SyncArgs)Kind()string{return "telegram_sync"}
 type DownloadArgs struct{MediaID int64 `json:"media_id"`}
@@ -33,7 +40,17 @@ type Handlers struct{
  Cleanup func(context.Context,CleanupArgs)error
 }
 
+type WorkerLimits struct{Download,Upload int}
+func DefaultWorkerLimits()WorkerLimits{return WorkerLimits{DownloadWorkers,UploadWorkers}}
+func(l WorkerLimits)Validate()error{
+ if l.Download<1||l.Download>16||l.Upload<1||l.Upload>16{return errors.New("worker limits must be between 1 and 16")}
+ return nil
+}
 func New(pool *pgxpool.Pool,h Handlers)(*river.Client[pgx.Tx],error){
+ return NewWithLimits(pool,h,DefaultWorkerLimits())
+}
+func NewWithLimits(pool *pgxpool.Pool,h Handlers,limits WorkerLimits)(*river.Client[pgx.Tx],error){
+ if err:=limits.Validate();err!=nil{return nil,err}
  if pool==nil||h.Sync==nil||h.Download==nil||h.Upload==nil||h.Cleanup==nil{return nil,errors.New("all queue handlers are required")}
  workers:=river.NewWorkers()
  river.AddWorker(workers,&handler[SyncArgs]{run:h.Sync})
@@ -42,8 +59,8 @@ func New(pool *pgxpool.Pool,h Handlers)(*river.Client[pgx.Tx],error){
  river.AddWorker(workers,&handler[CleanupArgs]{run:h.Cleanup})
  return river.NewClient(riverpgxv5.New(pool),&river.Config{
   Workers:workers,Queues:map[string]river.QueueConfig{
-   "telegram_sync":{MaxWorkers:1},"media_download":{MaxWorkers:2},
-   "media_upload":{MaxWorkers:2},"media_cleanup":{MaxWorkers:1},
+   "telegram_sync":{MaxWorkers:SyncWorkers},"media_download":{MaxWorkers:limits.Download},
+   "media_upload":{MaxWorkers:limits.Upload},"media_cleanup":{MaxWorkers:CleanupWorkers},
   },
  })
 }
@@ -52,7 +69,7 @@ func New(pool *pgxpool.Pool,h Handlers)(*river.Client[pgx.Tx],error){
 func EnqueueTx(ctx context.Context,client *river.Client[pgx.Tx],tx pgx.Tx,args river.JobArgs)error{
  switch args.(type){case SyncArgs,DownloadArgs,UploadArgs,CleanupArgs:default:return errors.New("unknown job type")}
  _,err:=client.InsertTx(ctx,tx,args,&river.InsertOpts{
-  Queue:args.Kind(),MaxAttempts:10,UniqueOpts:river.UniqueOpts{ByArgs:true,ByQueue:true},
+  Queue:args.Kind(),MaxAttempts:MaxAttempts,UniqueOpts:river.UniqueOpts{ByArgs:true,ByQueue:true},
  })
  return err
 }

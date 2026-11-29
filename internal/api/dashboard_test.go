@@ -5,6 +5,7 @@ import (
  "github.com/hctty27/telegram-backup/internal/buildinfo"
  "net/http"
  "net/http/httptest"
+ "os"
  "testing"
  "testing/fstest"
  "github.com/jackc/pgx/v5/pgxpool"
@@ -42,4 +43,44 @@ func TestVersionAuthentication(t *testing.T){
  var info buildinfo.Info
  if w.Code!=http.StatusOK||json.Unmarshal(w.Body.Bytes(),&info)!=nil||info!=buildinfo.Current(){t.Fatalf("unexpected version: %d %s",w.Code,w.Body.String())}
  if w.Header().Get("Cache-Control")!="no-store"{t.Fatal("version must not be cached")}
+}
+
+func TestMediaPageBounds(t *testing.T){
+ for _,tc:=range []struct{limit,offset string;wantLimit,wantOffset int64;valid bool}{
+  {"","",25,0,true},{"50","100",50,100,true},{"100","500",100,500,true},
+  {"0","",0,0,false},{"101","",0,0,false},{"25","-1",0,0,false},{"abc","0",0,0,false},
+ }{
+  limit,offset,err:=mediaPageBounds(tc.limit,tc.offset)
+  if (err==nil)!=tc.valid||tc.valid&&(limit!=tc.wantLimit||offset!=tc.wantOffset){t.Fatalf("pagination %+v: %d %d %v",tc,limit,offset,err)}
+ }
+}
+
+func TestMediaPaginationDatabase(t *testing.T){
+ url:=os.Getenv("TGB_INTEGRATION_DATABASE_URL")
+ if url==""{t.Skip("disposable integration database not configured")}
+ pool,err:=pgxpool.New(context.Background(),url);if err!=nil{t.Fatal(err)};defer pool.Close()
+ handler:=mediaPageQuery(pool,`SELECT f.id::text, 'file-'||f.id AS filename,'example group' AS chat_title,
+ CASE WHEN f.id%2=0 THEN 'completed' ELSE 'failed' END AS state FROM generate_series(1,125) AS f(id)`)
+ // Exercise the shared record query independently of media column names.
+ groups:=recordPageQuery(pool,`SELECT id::text,'group-'||id AS title,id%2=0 AS enabled FROM generate_series(1,125) AS g(id)`,"title","enabled::text")
+ w:=httptest.NewRecorder();groups.ServeHTTP(w,httptest.NewRequest(http.MethodGet,"/api/chats?limit=25&search=group-1&state=true",nil))
+ var result struct{Rows []struct{ID string `json:"id"`};Total int}
+ if w.Code!=200||json.Unmarshal(w.Body.Bytes(),&result)!=nil||result.Total!=18||len(result.Rows)!=18||result.Rows[0].ID!="124"{t.Fatalf("group filtering: %d %s",w.Code,w.Body.String())}
+ w=httptest.NewRecorder();groups.ServeHTTP(w,httptest.NewRequest(http.MethodGet,"/api/chats?limit=25&offset=100",nil))
+ if w.Code!=200||json.Unmarshal(w.Body.Bytes(),&result)!=nil||result.Total!=125||len(result.Rows)!=25||result.Rows[0].ID!="25"{t.Fatalf("group pagination: %d %s",w.Code,w.Body.String())}
+ w=httptest.NewRecorder();groups.ServeHTTP(w,httptest.NewRequest(http.MethodGet,"/api/chats",nil))
+ var legacy []struct{ID string `json:"id"`}
+ if w.Code!=200||json.Unmarshal(w.Body.Bytes(),&legacy)!=nil||len(legacy)!=100||legacy[0].ID!="125"{t.Fatalf("legacy group response: %d %s",w.Code,w.Body.String())}
+ type row struct{ID string `json:"id"`}
+ for _,tc:=range []struct{query,first string;total,n int}{
+  {"limit=25&offset=100","25",125,25},
+  {"limit=25&search=file-1&state=failed","125",19,19},
+  {"limit=25&search=example%20group&state=completed","124",62,25},
+  {"limit=25&offset=200","",125,0},
+ }{
+  w:=httptest.NewRecorder();handler.ServeHTTP(w,httptest.NewRequest(http.MethodGet,"/api/tasks?"+tc.query,nil))
+  var result struct{Rows []row `json:"rows"`;Total int `json:"total"`}
+  if w.Code!=200||json.Unmarshal(w.Body.Bytes(),&result)!=nil{t.Fatalf("query %s: %d %s",tc.query,w.Code,w.Body.String())}
+  if result.Total!=tc.total||len(result.Rows)!=tc.n||(tc.n>0&&result.Rows[0].ID!=tc.first){t.Fatalf("query %s: %+v",tc.query,result)}
+ }
 }

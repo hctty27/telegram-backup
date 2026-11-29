@@ -83,3 +83,24 @@ func TestRecoverPublishedHardlink(t *testing.T){
  if err:=RecoverPublished(root,1);err!=nil{t.Fatal(err)}
  if got,err:=os.ReadFile(dest);err!=nil||string(got)!="data"{t.Fatal("published data lost")}
 }
+
+func TestDiscardInactiveResume(t *testing.T){
+ root:=t.TempDir();_ = testQuota(t,root,1<<20)
+ part:=filepath.Join(root,"1.resume.part");meta:=filepath.Join(root,"1.resume.json");published:=filepath.Join(root,"1.media")
+ write:=func(p string){t.Helper();if err:=os.WriteFile(p,[]byte("abcd"),0600);err!=nil{t.Fatal(err)}}
+ write(part);write(meta);write(published)
+ if _,err:=DiscardInactiveResume(root,1);err==nil{t.Fatal("published stage must be preserved")}
+ if err:=os.Remove(published);err!=nil{t.Fatal(err)}
+ resumeMu.Lock();activeResumes[part]=true;resumeMu.Unlock()
+ _,err:=DiscardInactiveResume(root,1)
+ resumeMu.Lock();delete(activeResumes,part);resumeMu.Unlock()
+ if err==nil{t.Fatal("active prefix must be preserved")}
+ if err=os.Remove(meta);err!=nil{t.Fatal(err)}
+ if err=os.Symlink(part,meta);err!=nil{t.Fatal(err)}
+ if _,err=DiscardInactiveResume(root,1);err==nil{t.Fatal("symlink must be rejected")}
+ if _,err=os.Stat(part);err!=nil{t.Fatal("prefix removed despite unsafe metadata")}
+ if err=os.Remove(meta);err!=nil{t.Fatal(err)};write(meta)
+ removed,err:=DiscardInactiveResume(root,1);if err!=nil||removed!=4{t.Fatalf("discard: %d %v",removed,err)}
+ for _,p:=range []string{part,meta}{if _,err=os.Lstat(p);!errors.Is(err,os.ErrNotExist){t.Fatalf("residual path %s",p)}}
+ removed,err=DiscardInactiveResume(root,1);if err!=nil||removed!=0{t.Fatalf("repeat discard: %d %v",removed,err)}
+}

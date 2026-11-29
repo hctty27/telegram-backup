@@ -7,6 +7,7 @@ import(
  "io/fs"
  "net/http"
  "strings"
+ "strconv"
  "time"
 
  "github.com/hctty27/telegram-backup/internal/buildinfo"
@@ -35,29 +36,46 @@ func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional
   })
   r.Get("/overview",jsonQuery(pool,`SELECT json_build_object(
    'accounts',(SELECT count(*) FROM telegram_accounts),
-   'chats',(SELECT count(*) FROM telegram_chats WHERE enabled),
+   'chats',(SELECT count(*) FROM backup_policies p JOIN telegram_chats c ON c.id=p.chat_id WHERE p.desired_state='running' AND c.enabled AND NOT (p.backup_mode='history' AND EXISTS(SELECT 1 FROM sync_checkpoints sc WHERE sc.chat_id=c.id AND sc.history_complete) AND NOT EXISTS(SELECT 1 FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=c.id AND f.state<>'completed'))),
    'completed',(SELECT count(*) FROM media_files WHERE state='completed'),
-   'active',(SELECT count(*) FROM media_files WHERE state IN ('downloading','uploading','verifying')),
-   'failed',(SELECT count(*) FROM media_files WHERE state IN ('failed','blocked')),
+   'active',(SELECT count(*) FROM media_files WHERE cancelled_at IS NULL AND state IN ('downloading','uploading','verifying')),
+   'failed',(SELECT count(*) FROM media_files WHERE cancelled_at IS NULL AND state IN ('failed','blocked')),
    'staged_bytes',(SELECT coalesce(sum(staged_bytes),0) FROM media_files),
    'verified_bytes',(SELECT coalesce(sum(m.expected_bytes),0) FROM media_files m WHERE m.state='completed')
   )`))
-  r.Get("/accounts",jsonQuery(pool,`SELECT coalesce(json_agg(x),'[]'::json) FROM
-   (SELECT id::text,display_name,enabled,created_at FROM telegram_accounts ORDER BY id DESC LIMIT 100)x`))
-  r.Get("/chats",jsonQuery(pool,`SELECT coalesce(json_agg(x),'[]'::json) FROM
-   (SELECT c.id::text,c.title,c.peer_kind,c.enabled,p.remote_id::text,p.scan_interval_seconds,p.download_enabled,p.upload_enabled FROM telegram_chats c LEFT JOIN backup_policies p ON p.chat_id=c.id ORDER BY c.id DESC LIMIT 100)x`))
-  r.Get("/tasks",jsonQuery(pool,`SELECT coalesce(json_agg(x),'[]'::json) FROM
-   (SELECT f.id::text,f.filename,f.state,f.expected_bytes,f.updated_at,f.last_error,
-   j.state::text AS queue_state,j.attempt,j.max_attempts FROM media_files f
+  r.Get("/accounts",recordPageQuery(pool,`SELECT id::text,display_name,enabled,created_at FROM telegram_accounts`,"display_name","enabled::text"))
+  r.Get("/chats",recordPageQuery(pool,`SELECT * FROM (SELECT c.id::text,c.title,c.peer_kind,c.enabled,p.remote_id::text,p.scan_interval_seconds,p.download_enabled,p.upload_enabled,p.stopped_at,p.desired_state,p.backup_mode,p.boundary_message_id,p.media_mask,
+ (p.desired_state='paused' AND EXISTS(
+ SELECT 1 FROM media_files pf JOIN messages pm ON pm.id=pf.message_id JOIN river_job pj ON
+ ((pj.kind='media_download' AND pj.args->>'media_id'=pf.id::text) OR
+ (pj.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas pr WHERE pr.media_id=pf.id AND pr.id::text=pj.args->>'replica_id')))
+ WHERE pm.chat_id=c.id AND pj.state='running')) AS pause_pending,
+ (p.backup_mode='history' AND EXISTS(SELECT 1 FROM sync_checkpoints sc WHERE sc.chat_id=c.id AND sc.history_complete)) AS history_scan_complete,
+ (p.backup_mode='history' AND EXISTS(SELECT 1 FROM sync_checkpoints sc WHERE sc.chat_id=c.id AND sc.history_complete)
+ AND NOT EXISTS(SELECT 1 FROM media_files hf JOIN messages hm ON hm.id=hf.message_id WHERE hm.chat_id=c.id AND hf.state<>'completed')) AS history_backup_complete,
+ EXISTS(SELECT 1 FROM media_files f JOIN messages m ON m.id=f.message_id JOIN river_job j ON
+ ((j.kind='media_download' AND j.args->>'media_id'=f.id::text) OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas rp WHERE rp.media_id=f.id AND rp.id::text=j.args->>'replica_id')))
+ WHERE m.chat_id=c.id AND f.cancelled_at IS NOT NULL AND j.state IN ('available','pending','running','retryable','scheduled')) AS cancellation_pending FROM telegram_chats c LEFT JOIN backup_policies p ON p.chat_id=c.id) AS chats`,"title",`CASE
+ WHEN remote_id IS NULL THEN '未配置'
+ WHEN desired_state='stopped' THEN CASE WHEN cancellation_pending THEN '停止中' ELSE '已停止' END
+ WHEN desired_state='running' THEN CASE WHEN history_backup_complete THEN '已完成' ELSE '已启用' END
+ WHEN desired_state='paused' THEN CASE WHEN pause_pending THEN '暂停中' ELSE '已暂停' END
+ ELSE '旧策略部分启用' END`))
+  r.Get("/tasks",mediaPageQuery(pool,`SELECT f.id::text,f.filename,CASE WHEN f.cancelled_at IS NOT NULL AND EXISTS(SELECT 1 FROM river_job cj WHERE cj.state IN ('available','pending','running','retryable','scheduled') AND ((cj.kind='media_download' AND cj.args->>'media_id'=f.id::text) OR (cj.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas cp WHERE cp.media_id=f.id AND cp.id::text=cj.args->>'replica_id')))) THEN 'cancel_requested' WHEN f.cancelled_at IS NOT NULL THEN 'cancelled'
+   WHEN f.state NOT IN ('blocked','completed') AND f.download_enqueued AND NOT coalesce(j.state IN ('available','pending','running','retryable','scheduled'),false) THEN 'failed'
+   ELSE f.state END AS state,f.expected_bytes,f.updated_at,
+   CASE WHEN f.cancelled_at IS NULL AND f.state NOT IN ('blocked','completed') AND f.download_enqueued AND NOT coalesce(j.state IN ('available','pending','running','retryable','scheduled'),false)
+    THEN coalesce(f.last_error,'task inactive; retry required') ELSE f.last_error END AS last_error,c.title AS chat_title,
+   (f.state NOT IN ('blocked','completed') AND (f.cancelled_at IS NOT NULL OR f.download_enqueued) AND NOT coalesce(j.state IN ('available','pending','running','retryable','scheduled'),false)) AS can_retry,
+   (f.cancelled_at IS NOT NULL AND f.local_path IS NULL AND f.state IN ('discovered','downloading','retry_wait')) AS can_discard_partial,
+   j.state::text AS queue_state,j.attempt,j.max_attempts FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id
    LEFT JOIN LATERAL(SELECT rj.state,rj.attempt,rj.max_attempts FROM river_job rj
    WHERE (rj.kind IN ('media_download','media_cleanup') AND rj.args->>'media_id'=f.id::text)
    OR (rj.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=f.id AND p.id::text=rj.args->>'replica_id'))
-   ORDER BY rj.id DESC LIMIT 1) j ON true WHERE f.state<>'completed' ORDER BY f.id DESC LIMIT 100)x`))
-  r.Get("/archive",jsonQuery(pool,`SELECT coalesce(json_agg(x),'[]'::json) FROM
-   (SELECT id::text,filename,state,expected_bytes,updated_at FROM media_files WHERE state='completed' ORDER BY id DESC LIMIT 100)x`))
+   ORDER BY (rj.state IN ('available','pending','running','retryable','scheduled')) DESC,rj.id DESC LIMIT 1) j ON true WHERE f.state<>'completed'`))
+  r.Get("/archive",mediaPageQuery(pool,`SELECT f.id::text,f.filename,f.state,f.expected_bytes,f.updated_at,c.title AS chat_title FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE f.state='completed'`))
   for _,register:=range additional{register(r)}
-  r.Get("/storage",jsonQuery(pool,`SELECT coalesce(json_agg(x),'[]'::json) FROM
-   (SELECT id::text,name,kind,enabled FROM storage_remotes ORDER BY id DESC LIMIT 100)x`))
+  r.Get("/storage",recordPageQuery(pool,`SELECT id::text,name,kind,enabled FROM storage_remotes`,"name","enabled::text"))
   })
   r.Post("/auth/login",auth.login)
   r.Post("/auth/logout",auth.logout)
@@ -87,4 +105,41 @@ func jsonQuery(pool *pgxpool.Pool,sql string)http.HandlerFunc{
   w.Header().Set("Content-Type","application/json")
   _,_=w.Write(data)
  }
+}
+
+ // The legacy no-parameter endpoint returns the most recent 100 rows.
+ // The console requests a bounded page with filters applied before pagination.
+func mediaPageQuery(pool *pgxpool.Pool,base string)http.HandlerFunc{
+ return recordPageQuery(pool,base,"filename||' '||chat_title","state")
+}
+// searchExpr and stateExpr are fixed SQL expressions supplied by the route,
+// never request parameters. Every record projection exposes a numeric ID.
+func recordPageQuery(pool *pgxpool.Pool,base,searchExpr,stateExpr string)http.HandlerFunc{
+ legacy:=jsonQuery(pool,`SELECT coalesce(json_agg(x ORDER BY x.id::bigint DESC),'[]'::json) FROM (SELECT * FROM (`+base+`) AS records ORDER BY id::bigint DESC LIMIT 100)x`)
+ paged:=`WITH records AS (`+base+`), filtered AS (
+ SELECT * FROM records WHERE ($1='' OR strpos(lower(coalesce((`+searchExpr+`),'')),lower($1))>0)
+ AND ($2='' OR (`+stateExpr+`)=$2)
+ ), page AS (SELECT * FROM filtered ORDER BY id::bigint DESC LIMIT $3 OFFSET $4)
+ SELECT json_build_object('rows',coalesce((SELECT json_agg(page ORDER BY id::bigint DESC) FROM page),'[]'::json),'total',(SELECT count(*) FROM filtered))`
+ return func(w http.ResponseWriter,r *http.Request){
+  q:=r.URL.Query()
+  if !q.Has("limit")&&!q.Has("offset")&&!q.Has("search")&&!q.Has("state"){legacy(w,r);return}
+  limit,offset,err:=mediaPageBounds(q.Get("limit"),q.Get("offset"))
+  search,state:=strings.TrimSpace(q.Get("search")),q.Get("state")
+  if err!=nil||len(search)>512||len(state)>32{http.Error(w,"invalid media page",400);return}
+  ctx,cancel:=context.WithTimeout(r.Context(),10*time.Second);defer cancel()
+  var data []byte
+  if err=pool.QueryRow(ctx,paged,search,state,limit,offset).Scan(&data);err!=nil||!json.Valid(data){http.Error(w,"database query unavailable",503);return}
+  w.Header().Set("Content-Type","application/json")
+  w.Header().Set("Cache-Control","no-store")
+  _,_=w.Write(data)
+ }
+}
+func mediaPageBounds(rawLimit,rawOffset string)(int64,int64,error){
+ limit,offset:=int64(25),int64(0)
+ var err error
+ if rawLimit!=""{limit,err=strconv.ParseInt(rawLimit,10,64);if err!=nil{return 0,0,err}}
+ if rawOffset!=""{offset,err=strconv.ParseInt(rawOffset,10,64);if err!=nil{return 0,0,err}}
+ if limit<1||limit>100||offset<0{return 0,0,errors.New("invalid media pagination")}
+ return limit,offset,nil
 }

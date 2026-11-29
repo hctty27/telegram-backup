@@ -23,6 +23,8 @@ import(
  "github.com/riverqueue/river"
 )
 
+const SchedulerInterval=15*time.Second
+
 type TelegramSource interface{
  ReadPage(context.Context,int64,tg.InputPeerClass,int,int)(tgservice.Page,error)
  Fetch(context.Context,int64,tg.InputPeerClass,int,string,int64,int64,io.Writer)error
@@ -51,16 +53,20 @@ func(e *Engine)Handlers()queue.Handlers{
 // One sync worker and one server owner are required; the API does not enqueue
 // scans directly. Active River jobs prevent a second scan for the same chat.
 func(e *Engine)Schedule(ctx context.Context)error{
+ // Do not hold media locks while acquiring checkpoint locks. Discovery
+ // takes the chat/checkpoint locks first; separate transactions avoid
+ // an inverted lock order, with durable jobs committed at each boundary.
+ if err:=e.admitDownloads(ctx);err!=nil{return err}
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
- if err=e.admit(ctx,tx);err!=nil{return err}
  if _,err=tx.Exec(ctx,`INSERT INTO sync_checkpoints(chat_id)
  SELECT p.chat_id FROM backup_policies p JOIN telegram_chats c ON c.id=p.chat_id
  JOIN telegram_accounts a ON a.id=c.account_id JOIN storage_remotes r ON r.id=p.remote_id
- WHERE p.enabled AND c.enabled AND a.enabled AND r.enabled ON CONFLICT DO NOTHING`);err!=nil{return err}
+ WHERE (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.enabled) AND c.enabled AND a.enabled AND r.enabled ON CONFLICT DO NOTHING`);err!=nil{return err}
  rows,err:=tx.Query(ctx,`SELECT s.chat_id FROM sync_checkpoints s
  JOIN backup_policies p ON p.chat_id=s.chat_id JOIN telegram_chats c ON c.id=s.chat_id
  JOIN telegram_accounts a ON a.id=c.account_id JOIN storage_remotes r ON r.id=p.remote_id
- WHERE s.next_scan_at<=now() AND p.enabled AND c.enabled AND a.enabled AND r.enabled
+ WHERE s.next_scan_at<=now() AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.enabled) AND c.enabled AND a.enabled AND r.enabled
+ AND (p.backup_mode<>'history' OR NOT s.history_complete)
  AND NOT EXISTS(SELECT 1 FROM river_job j WHERE j.kind='telegram_sync'
  AND j.args->>'chat_id'=s.chat_id::text AND j.state IN ('available','pending','running','retryable','scheduled'))
  ORDER BY s.next_scan_at LIMIT 100 FOR UPDATE OF s SKIP LOCKED`)
@@ -71,20 +77,27 @@ func(e *Engine)Schedule(ctx context.Context)error{
  for _,id:=range ids{
   if _,err=tx.Exec(ctx,"UPDATE sync_checkpoints SET next_scan_at=now()+interval '5 minutes' WHERE chat_id=$1",id);err!=nil{return err}
   // Repeated periodic scans must not be deduplicated against completed jobs.
-  if _,err=e.Jobs.InsertTx(ctx,tx,queue.SyncArgs{ChatID:id},&river.InsertOpts{Queue:"telegram_sync",MaxAttempts:10});err!=nil{return err}
+  if _,err=e.Jobs.InsertTx(ctx,tx,queue.SyncArgs{ChatID:id},&river.InsertOpts{Queue:"telegram_sync",MaxAttempts:queue.MaxAttempts});err!=nil{return err}
  }
+ return tx.Commit(ctx)
+}
+
+func(e *Engine)admitDownloads(ctx context.Context)error{
+ tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
+ if err=e.admit(ctx,tx);err!=nil{return err}
  return tx.Commit(ctx)
 }
 
 func(e *Engine)Sync(ctx context.Context,a queue.SyncArgs)error{
  var account,peerID,hash,remote,high,before,scanHigh int64
- var kind string
- var interval int
+ var kind,mode string
+ var interval,mask int
+ var boundary int64
  err:=e.Pool.QueryRow(ctx,`SELECT c.account_id,c.peer_kind,c.peer_id,coalesce(c.access_hash,0),p.remote_id,p.scan_interval_seconds,
- s.incremental_high_water,coalesce(s.history_before_id,0),s.scan_high_water
+ s.incremental_high_water,coalesce(s.history_before_id,0),s.scan_high_water,p.backup_mode,coalesce(p.boundary_message_id,0),p.media_mask
  FROM telegram_chats c JOIN telegram_accounts a ON a.id=c.account_id JOIN backup_policies p ON p.chat_id=c.id
  JOIN storage_remotes r ON r.id=p.remote_id JOIN sync_checkpoints s ON s.chat_id=c.id
- WHERE c.id=$1 AND c.enabled AND a.enabled AND p.enabled AND r.enabled`,a.ChatID).Scan(&account,&kind,&peerID,&hash,&remote,&interval,&high,&before,&scanHigh)
+ WHERE c.id=$1 AND c.enabled AND a.enabled AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.enabled) AND r.enabled AND (p.backup_mode<>'history' OR NOT s.history_complete)`,a.ChatID).Scan(&account,&kind,&peerID,&hash,&remote,&interval,&high,&before,&scanHigh,&mode,&boundary,&mask)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
  peer,err:=tgservice.Peer(kind,peerID,hash);if err!=nil{return err}
  page,err:=e.Telegram.ReadPage(ctx,account,peer,int(high),int(before))
@@ -92,16 +105,20 @@ func(e *Engine)Sync(ctx context.Context,a queue.SyncArgs)error{
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
  // Recheck policy and cursor before committing; changes made during network I/O
  // must not cause new discoveries to use a stale destination.
- var currentRemote,currentHigh,currentBefore,currentScan int64
- err=tx.QueryRow(ctx,`SELECT p.remote_id,s.incremental_high_water,coalesce(s.history_before_id,0),s.scan_high_water
+ var chatLock int64
+ if err=tx.QueryRow(ctx,"SELECT id FROM telegram_chats WHERE id=$1 FOR UPDATE",a.ChatID).Scan(&chatLock);errors.Is(err,pgx.ErrNoRows){return nil}else if err!=nil{return err}
+ var currentRemote,currentHigh,currentBefore,currentScan,currentBoundary int64
+ var currentMode string;var currentMask int
+ err=tx.QueryRow(ctx,`SELECT p.remote_id,s.incremental_high_water,coalesce(s.history_before_id,0),s.scan_high_water,p.backup_mode,coalesce(p.boundary_message_id,0),p.media_mask
  FROM backup_policies p JOIN sync_checkpoints s ON s.chat_id=p.chat_id
- JOIN telegram_chats c ON c.id=p.chat_id WHERE p.chat_id=$1 AND p.enabled AND c.enabled
- FOR UPDATE OF p,s,c`,a.ChatID).Scan(&currentRemote,&currentHigh,&currentBefore,&currentScan)
+ JOIN telegram_chats c ON c.id=p.chat_id WHERE p.chat_id=$1 AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.enabled) AND c.enabled AND (p.backup_mode<>'history' OR NOT s.history_complete)
+ FOR UPDATE OF p,s,c`,a.ChatID).Scan(&currentRemote,&currentHigh,&currentBefore,&currentScan,&currentMode,&currentBoundary,&currentMask)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
- if currentRemote!=remote||currentHigh!=high||currentBefore!=before||currentScan!=scanHigh{return errors.New("scan configuration changed")}
+ if currentRemote!=remote||currentHigh!=high||currentBefore!=before||currentScan!=scanHigh||currentMode!=mode||currentBoundary!=boundary||currentMask!=mask{return errors.New("scan configuration changed")}
  wait,err:=e.historyBudget(ctx,tx,a.ChatID);if err!=nil{return err};if wait{return tx.Commit(ctx)}
  for _,m:=range page.Media{
-  if err=e.ingest(ctx,tx,a.ChatID,account,kind,peerID,remote,m);err!=nil{return err}
+  if !scopeAllows(mode,boundary,mask,m){continue}
+  if err=e.ingest(ctx,tx,a.ChatID,account,kind,peerID,remote,m,false);err!=nil{return err}
  }
  scanHigh=max(scanHigh,int64(page.First))
  if page.Complete{
@@ -122,21 +139,24 @@ func safeName(name string)string{
  return name
 }
 
+func cancelledTransfer()error{return river.JobCancel(errors.New("media cancelled by administrator"))}
+
 func(e *Engine)Download(ctx context.Context,a queue.DownloadArgs)error{
  var account,peerID,hash,msgID,expected int64
  var kind,key,state string
- var enabled bool
+ var enabled,cancelled bool
  err:=e.Pool.QueryRow(ctx,`SELECT c.account_id,c.peer_kind,c.peer_id,coalesce(c.access_hash,0),m.telegram_message_id,
- f.attachment_key,coalesce(f.expected_bytes,0),f.state,coalesce(p.download_enabled,true) FROM media_files f JOIN messages m ON m.id=f.message_id
- JOIN telegram_chats c ON c.id=m.chat_id LEFT JOIN backup_policies p ON p.chat_id=c.id WHERE f.id=$1`,a.MediaID).Scan(&account,&kind,&peerID,&hash,&msgID,&key,&expected,&state,&enabled)
+ f.attachment_key,coalesce(f.expected_bytes,0),f.state,coalesce(p.desired_state='running' OR p.desired_state='legacy_partial' AND p.download_enabled,false),f.cancelled_at IS NOT NULL FROM media_files f JOIN messages m ON m.id=f.message_id
+ JOIN telegram_chats c ON c.id=m.chat_id LEFT JOIN backup_policies p ON p.chat_id=c.id WHERE f.id=$1`,a.MediaID).Scan(&account,&kind,&peerID,&hash,&msgID,&key,&expected,&state,&enabled,&cancelled)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
+ if cancelled{return cancelledTransfer()}
  if state!="discovered"&&state!="downloading"&&state!="retry_wait"{return nil}
  if err=transferPaused(enabled);err!=nil{return err}
  if expected<=0||expected>e.MaxFile{
-  _,err=e.Pool.Exec(ctx,"UPDATE media_files SET state='blocked',last_error='file exceeds staging quota or size unknown',updated_at=now() WHERE id=$1",a.MediaID);return err
+  tag,err:=e.Pool.Exec(ctx,"UPDATE media_files SET state='blocked',last_error='file exceeds staging quota or size unknown',updated_at=now() WHERE id=$1 AND cancelled_at IS NULL",a.MediaID);if err!=nil{return err};if tag.RowsAffected()==0{return cancelledTransfer()};return nil
  }
  peer,err:=tgservice.Peer(kind,peerID,hash);if err!=nil{return err}
- if _,err=e.Pool.Exec(ctx,"UPDATE media_files SET state='downloading',last_error=NULL,updated_at=now() WHERE id=$1",a.MediaID);err!=nil{return err}
+ tag,err:=e.Pool.Exec(ctx,"UPDATE media_files SET state='downloading',last_error=NULL,updated_at=now() WHERE id=$1 AND cancelled_at IS NULL",a.MediaID);if err!=nil{return err};if tag.RowsAffected()==0{return cancelledTransfer()}
  target:=filepath.Join(e.Root,fmt.Sprintf("%d.media",a.MediaID))
  // Recover a fully published stage after a crash before DB commit. A private,
  // single-owner directory and the atomic link in Stage are required.
@@ -153,13 +173,13 @@ func(e *Engine)Download(ctx context.Context,a queue.DownloadArgs)error{
   })
   end()
   if errors.Is(err,disk.ErrCapacity){
-   _,dbErr:=e.Pool.Exec(ctx,"UPDATE media_files SET state='retry_wait',last_error='waiting for disk space',updated_at=now() WHERE id=$1",a.MediaID)
-   if dbErr!=nil{return dbErr};return river.JobSnooze(30*time.Second)
+   tag,dbErr:=e.Pool.Exec(ctx,"UPDATE media_files SET state='retry_wait',last_error='waiting for disk space',updated_at=now() WHERE id=$1 AND cancelled_at IS NULL",a.MediaID)
+   if dbErr!=nil{return dbErr};if tag.RowsAffected()==0{return cancelledTransfer()};return river.JobSnooze(30*time.Second)
   }
   if err!=nil{var backoff *tgservice.BackoffError;if errors.As(err,&backoff){return river.JobSnooze(backoff.Wait)};return fmt.Errorf("media download failed: %T",err)}
  }else{return statErr}
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
- if _,err=tx.Exec(ctx,"UPDATE media_files SET state='downloaded',local_path=$2,staged_bytes=$3,last_error=NULL,updated_at=now() WHERE id=$1",a.MediaID,target,expected);err!=nil{return err}
+ tag,err=tx.Exec(ctx,"UPDATE media_files SET state='downloaded',local_path=$2,staged_bytes=$3,last_error=NULL,updated_at=now() WHERE id=$1 AND cancelled_at IS NULL",a.MediaID,target,expected);if err!=nil{return err};if tag.RowsAffected()==0{return cancelledTransfer()}
  rows,err:=tx.Query(ctx,"SELECT id FROM media_replicas WHERE media_id=$1 AND state<>'verified'",a.MediaID);if err!=nil{return err}
  var ids []int64
  for rows.Next(){var id int64;if err=rows.Scan(&id);err!=nil{rows.Close();return err};ids=append(ids,id)}
@@ -172,22 +192,23 @@ func(e *Engine)Download(ctx context.Context,a queue.DownloadArgs)error{
 func(e *Engine)Upload(ctx context.Context,a queue.UploadArgs)error{
  var media,expected int64
  var local,remote,key,state string
- var enabled bool
- err:=e.Pool.QueryRow(ctx,`SELECT f.id,coalesce(f.expected_bytes,0),coalesce(f.local_path,''),r.name,p.remote_path,p.state,coalesce(b.upload_enabled,true)
- FROM media_replicas p JOIN media_files f ON f.id=p.media_id JOIN messages m ON m.id=f.message_id LEFT JOIN backup_policies b ON b.chat_id=m.chat_id JOIN storage_remotes r ON r.id=p.remote_id WHERE p.id=$1`,a.ReplicaID).Scan(&media,&expected,&local,&remote,&key,&state,&enabled)
- if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err};if state=="verified"{return nil}
+ var enabled,cancelled bool
+ err:=e.Pool.QueryRow(ctx,`SELECT f.id,coalesce(f.expected_bytes,0),coalesce(f.local_path,''),r.name,p.remote_path,p.state,coalesce(b.desired_state='running' OR b.desired_state='legacy_partial' AND b.upload_enabled,false),f.cancelled_at IS NOT NULL
+ FROM media_replicas p JOIN media_files f ON f.id=p.media_id JOIN messages m ON m.id=f.message_id LEFT JOIN backup_policies b ON b.chat_id=m.chat_id JOIN storage_remotes r ON r.id=p.remote_id WHERE p.id=$1`,a.ReplicaID).Scan(&media,&expected,&local,&remote,&key,&state,&enabled,&cancelled)
+ if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err};if cancelled{return cancelledTransfer()};if state=="verified"{return nil}
  if err=transferPaused(enabled);err!=nil{return err}
  if local!=filepath.Join(e.Root,fmt.Sprintf("%d.media",media)){return errors.New("unexpected staging path")}
  info,err:=os.Lstat(local);if err!=nil||!info.Mode().IsRegular()||info.Size()!=expected{return errors.New("staged file missing or changed")}
- if _,err=e.Pool.Exec(ctx,"UPDATE media_files SET state='uploading',updated_at=now() WHERE id=$1 AND state IN ('downloaded','uploading','verifying')",media);err!=nil{return err}
+ tag,err:=e.Pool.Exec(ctx,"UPDATE media_files SET state='uploading',updated_at=now() WHERE id=$1 AND cancelled_at IS NULL AND state IN ('downloaded','uploading','verifying')",media);if err!=nil{return err};if tag.RowsAffected()==0{return cancelledTransfer()}
  progressCtx,end:=e.Progress.Begin(ctx,fmt.Sprintf("upload:%d",a.ReplicaID),media,"upload",expected)
  v,err:=e.Cloud.UploadVerified(progressCtx,local,remote,key);end();if err!=nil{return err};if v.Bytes!=expected{return errors.New("verified size mismatch")}
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
  // Serialize final verification and the decision to clean up across replicas.
  var locked int64
- if err=tx.QueryRow(ctx,"SELECT id FROM media_files WHERE id=$1 FOR UPDATE",media).Scan(&locked);err!=nil{return err}
+ if err=tx.QueryRow(ctx,"SELECT id,cancelled_at IS NOT NULL FROM media_files WHERE id=$1 FOR UPDATE",media).Scan(&locked,&cancelled);err!=nil{return err}
+ if cancelled{return cancelledTransfer()}
  if _,err=tx.Exec(ctx,"UPDATE media_replicas SET state='verified',remote_object_id=$2,verified_sha256=$3,verified_at=now() WHERE id=$1",a.ReplicaID,v.ID,v.SHA256);err!=nil{return err}
- tag,err:=tx.Exec(ctx,`UPDATE media_files f SET state='cleanup_pending',sha256=$2,last_error=NULL,updated_at=now()
+ tag,err=tx.Exec(ctx,`UPDATE media_files f SET state='cleanup_pending',sha256=$2,last_error=NULL,updated_at=now()
  WHERE f.id=$1 AND f.local_path IS NOT NULL AND NOT EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=f.id AND p.state<>'verified')`,media,v.SHA256)
  if err!=nil{return err}
  if tag.RowsAffected()==1{if err=queue.EnqueueTx(ctx,e.Jobs,tx,queue.CleanupArgs{MediaID:media});err!=nil{return err}}
@@ -205,7 +226,7 @@ func(e *Engine)Cleanup(ctx context.Context,a queue.CleanupArgs)error{
  return tx.Commit(ctx)
 }
 
-func(e *Engine)ingest(ctx context.Context,tx pgx.Tx,chatID,account int64,kind string,peerID,remote int64,m tgservice.Media)error{
+func(e *Engine)ingest(ctx context.Context,tx pgx.Tx,chatID,account int64,kind string,peerID,remote int64,m tgservice.Media,live bool)error{
  var err error
   var message,media,replica int64
   err=tx.QueryRow(ctx,`INSERT INTO messages(chat_id,telegram_message_id,sent_at) VALUES($1,$2,$3)
@@ -222,9 +243,9 @@ func(e *Engine)ingest(ctx context.Context,tx pgx.Tx,chatID,account int64,kind st
   var size any=m.Size
   state:="discovered"
   if m.Size<=0{size=nil;state="blocked"}else if m.Size>e.MaxFile{state="blocked"}
-  err=tx.QueryRow(ctx,`INSERT INTO media_files(message_id,attachment_key,filename,mime_type,expected_bytes,state,last_error)
-  VALUES($1,$2,$3,$4,$5,$6,CASE WHEN $6='blocked' THEN 'unknown size or exceeds staging quota' END)
-  ON CONFLICT(message_id,attachment_key) DO NOTHING RETURNING id`,message,m.Key,safeName(m.Name),m.MIME,size,state).Scan(&media)
+  err=tx.QueryRow(ctx,`INSERT INTO media_files(message_id,attachment_key,filename,mime_type,expected_bytes,state,last_error,discovered_live)
+  VALUES($1,$2,$3,$4,$5,$6,CASE WHEN $6='blocked' THEN 'unknown size or exceeds staging quota' END,$7)
+  ON CONFLICT(message_id,attachment_key) DO NOTHING RETURNING id`,message,m.Key,safeName(m.Name),m.MIME,size,state,live).Scan(&media)
   if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
   directory,err:=archiveDirectory(ctx,tx,chatID,account,kind,peerID,m);if err!=nil{return err}
   key:=fmt.Sprintf("%s/%d-%d-%s",directory,m.MessageID,media,safeName(m.Name))
@@ -239,13 +260,34 @@ func(e *Engine)ingest(ctx context.Context,tx pgx.Tx,chatID,account int64,kind st
 // advances a scan cursor. A new message is stored even when admission is full.
 func(e *Engine)IngestLive(ctx context.Context,event tgservice.LiveEvent)error{
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
- var chat,remote int64
- err=tx.QueryRow(ctx,`SELECT c.id,p.remote_id FROM telegram_chats c
+ var chatLock int64
+ err=tx.QueryRow(ctx,"SELECT id FROM telegram_chats WHERE account_id=$1 AND peer_kind=$2 AND peer_id=$3 FOR UPDATE",event.AccountID,event.PeerKind,event.PeerID).Scan(&chatLock)
+ if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
+ var chat,remote,boundary int64;var mode string;var mask int
+ err=tx.QueryRow(ctx,`SELECT c.id,p.remote_id,p.backup_mode,coalesce(p.boundary_message_id,0),p.media_mask FROM telegram_chats c
  JOIN backup_policies p ON p.chat_id=c.id JOIN telegram_accounts a ON a.id=c.account_id
  JOIN storage_remotes r ON r.id=p.remote_id
- WHERE c.account_id=$1 AND c.peer_kind=$2 AND c.peer_id=$3 AND c.enabled AND p.enabled AND a.enabled AND r.enabled
- FOR UPDATE OF c,p`,event.AccountID,event.PeerKind,event.PeerID).Scan(&chat,&remote)
+ WHERE c.account_id=$1 AND c.peer_kind=$2 AND c.peer_id=$3 AND c.enabled AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.enabled) AND a.enabled AND r.enabled
+ FOR UPDATE OF c,p`,event.AccountID,event.PeerKind,event.PeerID).Scan(&chat,&remote,&mode,&boundary,&mask)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
- if err=e.ingest(ctx,tx,chat,event.AccountID,event.PeerKind,event.PeerID,remote,event.Media);err!=nil{return err}
+ if mode=="history"||!scopeAllows(mode,boundary,mask,event.Media){return nil}
+ if err=e.ingest(ctx,tx,chat,event.AccountID,event.PeerKind,event.PeerID,remote,event.Media,true);err!=nil{return err}
  return tx.Commit(ctx)
+}
+
+ // scopeAllows applies identical discovery filters to polling and live events.
+ // A document's MIME determines its category; unknown MIME is an ordinary file.
+func scopeAllows(mode string,boundary int64,mask int,m tgservice.Media)bool{
+ id:=int64(m.MessageID)
+ if mode=="new"&&id<=boundary||mode=="history"&&id>boundary{return false}
+ mime:=strings.ToLower(strings.TrimSpace(strings.SplitN(m.MIME,";",2)[0]))
+ bit:=8
+ switch{
+ case strings.HasPrefix(m.Key,"photo:")||strings.HasPrefix(mime,"image/"):bit=1
+ case strings.HasPrefix(mime,"video/"):bit=2
+ case strings.HasPrefix(mime,"audio/"):bit=4
+ case strings.HasPrefix(mime,"application/")||strings.HasPrefix(mime,"text/")||mime=="":bit=8
+ default:bit=16
+ }
+ return mask&bit!=0
 }

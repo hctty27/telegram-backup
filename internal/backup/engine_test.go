@@ -70,7 +70,7 @@ func TestDurablePipeline(t *testing.T){
  if err=pool.QueryRow(ctx,"INSERT INTO telegram_chats(account_id,peer_kind,peer_id,title,enabled) VALUES($1,'chat',100,'test',true) RETURNING id",account).Scan(&chat);err!=nil{t.Fatal(err)}
  name:="integration-"+time.Now().Format("20060102150405.000000000")
  if err=pool.QueryRow(ctx,"INSERT INTO storage_remotes(name,kind,config_ciphertext,enabled) VALUES($1,'test',decode('','hex'),true) RETURNING id",name).Scan(&remote);err!=nil{t.Fatal(err)}
- if _,err=pool.Exec(ctx,"INSERT INTO backup_policies(chat_id,remote_id,enabled) VALUES($1,$2,true)",chat,remote);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"INSERT INTO backup_policies(chat_id,remote_id,enabled,desired_state) VALUES($1,$2,true,'running')",chat,remote);err!=nil{t.Fatal(err)}
  if err=e.Schedule(ctx);err!=nil{t.Fatal(err)}
  event:=tgservice.LiveEvent{AccountID:account,PeerKind:"chat",PeerID:100,Media:tgservice.Media{MessageID:42,Date:time.Unix(1700000000,0),Key:"document:123",Name:"test.mp4",MIME:"video/mp4",Size:3}}
  if err=e.IngestLive(ctx,event);err!=nil{t.Fatal(err)}
@@ -84,22 +84,34 @@ func TestDurablePipeline(t *testing.T){
  var count int
  if err=pool.QueryRow(ctx,"SELECT count(*) FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=$1",chat).Scan(&count);err!=nil||count!=1{t.Fatalf("media dedup: count=%d err=%v",count,err)}
  if err=pool.QueryRow(ctx,"SELECT f.id,p.id FROM media_files f JOIN messages m ON m.id=f.message_id JOIN media_replicas p ON p.media_id=f.id WHERE m.chat_id=$1",chat).Scan(&media,&replica);err!=nil{t.Fatal(err)}
- if _,err=pool.Exec(ctx,"UPDATE backup_policies SET download_enabled=false WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
+ // A cancelled discovery remains deduplicated and cannot be admitted or downloaded.
+ if _,err=pool.Exec(ctx,"UPDATE media_files SET cancelled_at=now() WHERE id=$1",media);err!=nil{t.Fatal(err)}
+ if err=e.IngestLive(ctx,event);err!=nil{t.Fatal(err)}
+ if err=e.Schedule(ctx);err!=nil{t.Fatal(err)}
+ if err=e.Download(ctx,queue.DownloadArgs{MediaID:media});err==nil{t.Fatal("cancelled worker must return cancellation")}
+ var cancelledAdmitted bool;var cancelledState string
+ if err=pool.QueryRow(ctx,"SELECT download_enqueued,state FROM media_files WHERE id=$1",media).Scan(&cancelledAdmitted,&cancelledState);err!=nil||cancelledAdmitted||cancelledState!="discovered"{t.Fatalf("cancelled discovery advanced: %v %s %v",cancelledAdmitted,cancelledState,err)}
+ stats,err:=e.ChatQueueStats(ctx,chat);if err!=nil||stats.Cancelled!=1||stats.WaitingDownload!=0||stats.PendingBytes!=0{t.Fatalf("cancelled stats: %+v %v",stats,err)}
+ if _,err=pool.Exec(ctx,"UPDATE media_files SET cancelled_at=NULL WHERE id=$1",media);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"UPDATE backup_policies SET download_enabled=false,desired_state='legacy_partial' WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
  if err=e.Schedule(ctx);err!=nil{t.Fatal(err)}
  var admitted bool
  if err=pool.QueryRow(ctx,"SELECT download_enqueued FROM media_files WHERE id=$1",media).Scan(&admitted);err!=nil||admitted{t.Fatalf("paused admission: %v %v",admitted,err)}
  if err=e.Download(ctx,queue.DownloadArgs{MediaID:media});err==nil{t.Fatal("paused download did not snooze")}
- if _,err=pool.Exec(ctx,"UPDATE backup_policies SET download_enabled=true WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"UPDATE backup_policies SET download_enabled=true,desired_state='running' WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
  if err=e.Schedule(ctx);err!=nil{t.Fatal(err)}
  if err=pool.QueryRow(ctx,"SELECT download_enqueued FROM media_files WHERE id=$1",media).Scan(&admitted);err!=nil||!admitted{t.Fatalf("resume admission: %v %v",admitted,err)}
  if err=e.Download(ctx,queue.DownloadArgs{MediaID:media});err!=nil{t.Fatal(err)}
  var local,state string
  if err=pool.QueryRow(ctx,"SELECT local_path,state FROM media_files WHERE id=$1",media).Scan(&local,&state);err!=nil||state!="downloaded"{t.Fatalf("staging: %s %v",state,err)}
+ if _,err=pool.Exec(ctx,"UPDATE media_files SET cancelled_at=now() WHERE id=$1",media);err!=nil{t.Fatal(err)}
+ if err=e.Upload(ctx,queue.UploadArgs{ReplicaID:replica});err==nil{t.Fatal("cancelled upload must return cancellation")}
+ if _,err=pool.Exec(ctx,"UPDATE media_files SET cancelled_at=NULL WHERE id=$1",media);err!=nil{t.Fatal(err)}
  if err=e.Cleanup(ctx,queue.CleanupArgs{MediaID:media});err!=nil{t.Fatal(err)}
  if _,err=os.Stat(local);err!=nil{t.Fatal("unverified local file deleted")}
- if _,err=pool.Exec(ctx,"UPDATE backup_policies SET upload_enabled=false WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"UPDATE backup_policies SET upload_enabled=false,desired_state='legacy_partial' WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
  if err=e.Upload(ctx,queue.UploadArgs{ReplicaID:replica});err==nil{t.Fatal("paused upload did not snooze")}
- if _,err=pool.Exec(ctx,"UPDATE backup_policies SET upload_enabled=true WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"UPDATE backup_policies SET upload_enabled=true,desired_state='running' WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
  if err=e.Upload(ctx,queue.UploadArgs{ReplicaID:replica});err!=nil{t.Fatal(err)}
  if err=pool.QueryRow(ctx,"SELECT state FROM media_files WHERE id=$1",media).Scan(&state);err!=nil||state!="cleanup_pending"{t.Fatalf("verify: %s %v",state,err)}
  if err=e.Cleanup(ctx,queue.CleanupArgs{MediaID:media});err!=nil{t.Fatal(err)}
@@ -130,4 +142,44 @@ func TestDurablePipeline(t *testing.T){
  if err=e.IngestLive(ctx,photo);err!=nil{t.Fatal(err)}
  var key string
  if err=pool.QueryRow(ctx,"SELECT count(*),min(f.attachment_key) FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=$1 AND m.telegram_message_id=45",chat).Scan(&count,&key);err!=nil||count!=1||key!="photo:123:s"{t.Fatalf("legacy photo dedup: count=%d key=%q err=%v",count,key,err)}
+ // Existing policy is unchanged; create two scoped policies with explicit boundaries.
+ for _,tc:=range []struct{kind string;peer,high,before int64;want int64}{{"new",101,42,0,43},{"history",102,0,43,42}}{
+  var scopedChat int64
+  if err=pool.QueryRow(ctx,"INSERT INTO telegram_chats(account_id,peer_kind,peer_id,title,enabled) VALUES($1,'chat',$2,'scoped',true) RETURNING id",account,tc.peer).Scan(&scopedChat);err!=nil{t.Fatal(err)}
+  if _,err=pool.Exec(ctx,"INSERT INTO backup_policies(chat_id,remote_id,enabled,backup_mode,boundary_message_id,media_mask,desired_state) VALUES($1,$2,true,$3,42,2,'running')",scopedChat,remote,tc.kind);err!=nil{t.Fatal(err)}
+  if _,err=pool.Exec(ctx,"INSERT INTO sync_checkpoints(chat_id,incremental_high_water,history_before_id) VALUES($1,$2,nullif($3::bigint,0))",scopedChat,tc.high,tc.before);err!=nil{t.Fatal(err)}
+  live:=event;live.PeerID=tc.peer
+  for _,id:=range []int{42,43}{live.Media.MessageID=id;if err=e.IngestLive(ctx,live);err!=nil{t.Fatal(err)}}
+  live.Media.MessageID=44;live.Media.MIME="image/jpeg";live.Media.Key="photo:123:y"
+  if err=e.IngestLive(ctx,live);err!=nil{t.Fatal(err)}
+  if err=e.Sync(ctx,queue.SyncArgs{ChatID:scopedChat});err!=nil{t.Fatal(err)}
+  var n int;var got int64
+  if err=pool.QueryRow(ctx,"SELECT count(*),coalesce(min(m.telegram_message_id),0) FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=$1",scopedChat).Scan(&n,&got);err!=nil||n!=1||got!=tc.want{t.Fatalf("scope %s count=%d id=%d err=%v",tc.kind,n,got,err)}
+  var liveSource bool
+  if err=pool.QueryRow(ctx,"SELECT f.discovered_live FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=$1",scopedChat).Scan(&liveSource);err!=nil||liveSource!=(tc.kind=="new"){t.Fatalf("discovery source %s: %v %v",tc.kind,liveSource,err)}
+  if tc.kind=="history"{
+   var complete bool
+   if err=pool.QueryRow(ctx,"SELECT history_complete FROM sync_checkpoints WHERE chat_id=$1",scopedChat).Scan(&complete);err!=nil||!complete{t.Fatalf("historical scan incomplete: %v %v",complete,err)}
+   if err=e.Sync(ctx,queue.SyncArgs{ChatID:scopedChat});err!=nil{t.Fatal(err)}
+  }
+ }
+
+}
+
+func TestBackupScopeFilters(t *testing.T){
+ for _,tc:=range []struct{mode string;id int;mime,key string;mask int;want bool}{
+  {"all",1,"video/mp4","document:1",31,true},
+  {"new",42,"video/mp4","document:1",2,false},
+  {"new",43,"VIDEO/MP4; x=y","document:1",2,true},
+  {"history",42,"video/mp4","document:1",2,true},
+  {"history",43,"video/mp4","document:1",2,false},
+  {"history",1,"image/jpeg","photo:1:y",2,false},
+  {"all",1,"","document:1",8,true},
+  {"all",1,"audio/ogg","document:1",4,true},
+  {"all",1,"image/png","document:1",1,true},
+  {"all",1,"application/zip","document:1",8,true},
+  {"all",1,"model/gltf+json","document:1",16,true},
+ }{
+  if got:=scopeAllows(tc.mode,42,tc.mask,tgservice.Media{MessageID:tc.id,MIME:tc.mime,Key:tc.key});got!=tc.want{t.Fatalf("scope %+v got %v",tc,got)}
+ }
 }

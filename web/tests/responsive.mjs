@@ -7,13 +7,14 @@ const {chromium,webkit,devices}=createRequire(join(dir,"package.json"))("playwri
 const token="browser-smoke-test-token-not-for-production";
 const long="非常长的群组名称".repeat(18)+"_"+"x".repeat(160);
 const account={id:"1",display_name:long,enabled:true,created_at:"2026-01-01T00:00:00Z"};
-const group={id:"2",title:long,peer_kind:"channel",enabled:true,remote_id:"4",scan_interval_seconds:300};
+const group={id:"2",title:long,peer_kind:"channel",enabled:true,remote_id:"4",scan_interval_seconds:300,download_enabled:true,upload_enabled:true};
 const task={id:"3",filename:long+".mp4",state:"failed",expected_bytes:1234567890,queue_state:"discarded",attempt:10,last_error:long,updated_at:"2026-01-01T00:00:00Z"};
 const remote={id:"4",name:"drive",kind:"drive",enabled:true};
 const disk={staged_bytes:1024,free_bytes:10737418240,quota_bytes:10737418240,reserve_bytes:5368709120,promised_bytes:1024,available_bytes:5368709120};
 const overview={accounts:1,chats:1,completed:1200,active:1,failed:1,staged_bytes:1024,verified_bytes:1234567890123};
 const version={service:"telegram-backup",version:"main-123456789abc",commit:"123456789abcdef0123456789abcdef012345678",build_time:"2026-11-28T00:00:00Z",go_version:"go1.27.4",platform:"linux/amd64"};
-const fixtures={version,overview,accounts:[account],chats:[group],tasks:[task],archive:[{...task,state:"completed"}],storage:[remote],capabilities:{workers_enabled:true,google_oauth:true}};
+const settings={workers_enabled:true,cache_bytes:10737418240,reserve_bytes:5368709120,download_workers:2,upload_workers:2,scan_workers:1,cleanup_workers:1,scheduler_interval_seconds:15,max_attempts:10,history_high_water:500,history_low_water:200,download_window:8,chat_download_window:4,history_priority_age_seconds:300,cleanup_verified_only:true};
+const fixtures={version,overview,settings,accounts:[account],chats:[group],tasks:[task],archive:[{...task,state:"completed"}],storage:[remote],capabilities:{workers_enabled:true,google_oauth:true}};
 const cases=[
  ["compact 320px",chromium,{viewport:{width:320,height:720},isMobile:true,hasTouch:true}],
  ["iPhone Safari emulation",webkit,{...devices["iPhone 13"]}],
@@ -33,6 +34,10 @@ for(const [label,type,options] of cases){
  const errors=[];
  page.on("pageerror",error=>errors.push(error.message));
  let postAccount=false;
+ let runtimeSettings={...settings};
+ let chatPolicy={...group,backup_mode:"all",media_mask:31};
+ let freshPolicy={id:"6",title:"scope test",peer_kind:"channel",enabled:false,remote_id:null};
+ let deferredTask={...task,id:"5",filename:"queued-test.mp4",state:"discovered",queue_state:null};
  let signedIn=false;
  let loginState={state:"idle"};
  let codeTries=0;
@@ -81,6 +86,53 @@ for(const [label,type,options] of cases){
    postAccount=data.name==="Test account"&&data.api_id===123&&data.api_hash.length===32;
    return route.fulfill({json:{id:"1"}});
   }
+  if(name==="tasks"||name==="archive"){
+   const params=new URL(req.url()).searchParams;
+   const source=name==="tasks"?[task,deferredTask,...Array.from({length:123},(_,i)=>({...task,id:String(100+i),filename:"history-"+i+".mp4",state:"discovered",queue_state:null}))]:fixtures.archive;
+   if(!params.has("limit"))return route.fulfill({json:source.slice(0,100)});
+   const search=params.get("search")||"",state=params.get("state")||"";
+   const filtered=source.filter(r=>(!search||r.filename.toLowerCase().includes(search.toLowerCase()))&&(!state||r.state===state));
+   const offset=Number(params.get("offset")),limit=Number(params.get("limit"));
+   return route.fulfill({json:{rows:filtered.slice(offset,offset+limit),total:filtered.length}});
+  }
+  if(name==="tasks/5/cancel"&&req.method()==="POST"){deferredTask={...deferredTask,state:"cancelled",can_discard_partial:true};return route.fulfill({json:{ok:true}});}
+  if(name==="tasks/5/discard-partial"&&req.method()==="POST"){assert.equal(deferredTask.state,"cancelled");assert.equal(req.postDataJSON().confirm,true);return route.fulfill({json:{ok:true,removed_bytes:4096}});}
+  if(name==="tasks/5/retry"&&req.method()==="POST"){deferredTask={...deferredTask,state:"discovered"};return route.fulfill({json:{ok:true}});}
+  if(["accounts","chats","storage"].includes(name)&&req.method()==="GET"){
+   const params=new URL(req.url()).searchParams;
+   const source=name==="chats"?[chatPolicy,freshPolicy,...Array.from({length:123},(_,i)=>({id:String(300+i),title:"older-group-"+i,peer_kind:"chat",enabled:false,remote_id:null}))]:name==="storage"?[remote,...Array.from({length:123},(_,i)=>({id:String(500+i),name:"archive-"+i,kind:"drive",enabled:true}))]:fixtures[name];
+   if(!params.has("limit"))return route.fulfill({json:source});
+   const offset=Number(params.get("offset")),limit=Number(params.get("limit"));
+   const search=(params.get("search")||"").toLowerCase(),state=params.get("state")||"";
+   const filtered=source.filter(r=>{
+    const label=name!=="chats"?String(r.enabled):!r.remote_id?"未配置":r.desired_state==="stopped"?"已停止":r.desired_state==="paused"?(r.pause_pending?"暂停中":"已暂停"):"已启用";
+    return (!search||String(r.title||r.display_name||r.name||"").toLowerCase().includes(search))&&(!state||state===label);
+   });
+   return route.fulfill({json:{rows:filtered.slice(offset,offset+limit),total:filtered.length}});
+  }
+  if(name==="chats/6/queue")return route.fulfill({json:{}});
+  if(name==="chats/6/policy"&&req.method()==="PUT"){
+   const data=req.postDataJSON();assert.equal(data.remote_id,"622");assert.equal(data.backup_mode,"new");assert.equal(data.media_mask,30);assert.equal(data.enabled,true);
+   freshPolicy={...freshPolicy,...data};return route.fulfill({json:{ok:true}});
+  }
+  if(name==="chats/2/stop"&&req.method()==="POST"){
+   chatPolicy={...chatPolicy,enabled:false,download_enabled:false,upload_enabled:false,stopped_at:"2026-11-28T00:00:00Z",desired_state:"stopped",pause_pending:false,cancellation_pending:false};
+   return route.fulfill({json:{ok:true,cancelled_count:1,cancellation_pending:false}});
+  }
+  if(name==="chats/2/queue")return route.fulfill({json:{}});
+  if(name==="chats/2/backup-state"&&req.method()==="POST"){
+   const data=req.postDataJSON();assert.deepEqual(Object.keys(data),["running"]);
+   chatPolicy={...chatPolicy,enabled:data.running,download_enabled:data.running,upload_enabled:data.running,stopped_at:data.running?null:chatPolicy.stopped_at,desired_state:data.running?"running":"paused",pause_pending:!data.running};
+   return route.fulfill({json:{ok:true}});
+  }
+  if(name==="chats/2/policy"&&req.method()==="PATCH"){
+   const data=req.postDataJSON();assert.deepEqual(Object.keys(data),["scan_interval_seconds"]);
+   chatPolicy={...chatPolicy,scan_interval_seconds:data.scan_interval_seconds};return route.fulfill({json:{ok:true}});
+  }
+  if(name==="settings/admission"&&req.method()==="PUT"){
+   const data=req.postDataJSON();assert.deepEqual(data,{download_window:12,chat_download_window:6,history_priority_age_seconds:120});runtimeSettings={...runtimeSettings,...data};return route.fulfill({json:data});
+  }
+  if(name==="settings")return route.fulfill({json:runtimeSettings});
   if(name in fixtures)return route.fulfill({json:fixtures[name]});
   return route.fulfill({status:404,body:"not found"});
  });
@@ -114,17 +166,92 @@ for(const [label,type,options] of cases){
   await theme.click();
   await page.waitForFunction(()=>document.documentElement.classList.contains("dark")===(getComputedStyle(document.documentElement).colorScheme==="dark"));
   await noOverflow(page,label+" theme");
-  const pages=[["Telegram 账号","添加与授权 Telegram 账号"],["群组管理","备份策略"],["任务中心","失败任务恢复"],["媒体归档",null],["云存储","添加 Google Drive"]];
+  const pages=[["Telegram 账号","添加与授权 Telegram 账号"],["群组管理","备份策略"],["任务中心","失败任务恢复"],["媒体归档",null],["云存储","添加 Google Drive"],["系统设置","当前运行配置"]];
   for(const [name,heading] of pages){
    if(mobile)await page.getByRole("button",{name:"打开导航"}).click();
    await nav.getByRole("button",{name,exact:true}).click();
    await page.getByRole("heading",{name,exact:true,level:1}).waitFor();
    if(heading)await page.getByRole("heading",{name:heading,exact:true}).waitFor();
+   if(name==="系统设置"){
+    await page.getByRole("heading",{name:"传输与调度",exact:true}).waitFor();
+    await page.getByRole("heading",{name:"磁盘保护",exact:true}).waitFor();
+    await page.getByText("10.0 GiB",{exact:true}).waitFor();
+    await page.getByLabel("全局下载窗口",{exact:true}).fill("12");
+    await page.getByLabel("单群组下载窗口",{exact:true}).fill("13");
+    assert.equal(await page.getByRole("button",{name:"保存调度设置",exact:true}).isDisabled(),true);
+    await page.getByLabel("单群组下载窗口",{exact:true}).fill("6");
+    await page.getByLabel("历史提权等待（秒）",{exact:true}).fill("120");
+    await page.getByRole("button",{name:"保存调度设置",exact:true}).click();
+    await page.getByText("调度设置已保存，下一轮调度生效",{exact:true}).waitFor();
+    await page.getByText("12 个",{exact:true}).waitFor();
+    await noOverflow(page,label+" settings");
+    continue;
+   }
    if(mobile){
     assert.equal(await nav.isVisible(),false,label+" nav did not close");
     await page.getByTestId("mobile-records").waitFor({state:"visible"});
    }else await page.locator("table").waitFor({state:"visible"});
    await noOverflow(page,label+" "+name);
+   if(name==="任务中心"){
+    await page.getByLabel("选择待取消任务").selectOption("5");
+    await page.getByRole("button",{name:"取消任务",exact:true}).click();
+    await page.getByText("已取消，保留本地与云端文件",{exact:true}).waitFor();
+    await page.getByLabel("选择失败任务").selectOption("5");
+    page.once("dialog",dialog=>dialog.accept());
+    await page.getByRole("button",{name:"清理下载断点",exact:true}).click();
+    await page.getByText("已清理下载断点（4,096 字节），任务仍为已取消",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"重试",exact:true}).click();
+    await page.getByText("已重新入队",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"下一页",exact:true}).click();
+    await page.getByText("26–50 / 125（全库匹配）",{exact:true}).waitFor();
+    await page.getByRole("searchbox",{name:"搜索记录"}).fill("history-122.mp4");
+    await page.getByText("1–1 / 1（全库匹配）",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"重置筛选",exact:true}).click();
+    await page.getByText("1–25 / 125（全库匹配）",{exact:true}).waitFor();
+    await noOverflow(page,label+" task cancellation");
+   }
+   if(name==="群组管理"){
+    await page.getByLabel("群组",{exact:true}).selectOption("2");
+    await page.getByText("备份状态：已启用",{exact:true}).waitFor();
+    await page.getByLabel("补偿扫描间隔（秒）").fill("600");
+    await page.getByRole("button",{name:"暂停备份",exact:true}).click();
+    await page.getByText("备份状态：暂停中",{exact:true}).waitFor();
+    assert.equal(await page.getByRole("button",{name:"暂停备份",exact:true}).count(),0);
+    chatPolicy={...chatPolicy,pause_pending:false};
+    await page.getByText("备份状态：已暂停",{exact:true}).waitFor({timeout:15000});
+    assert.equal(chatPolicy.scan_interval_seconds,300,label+" pause must not save interval");
+    await page.getByRole("button",{name:"保存设置",exact:true}).click();
+    await page.getByText("设置已保存，备份状态不变",{exact:true}).waitFor();
+    assert.equal(chatPolicy.scan_interval_seconds,600);
+    assert.equal(chatPolicy.enabled,false);
+    await page.getByRole("button",{name:"恢复备份",exact:true}).click();
+    await page.getByText("备份状态：已启用",{exact:true}).waitFor();
+    assert.equal(chatPolicy.download_enabled,true);
+    assert.equal(chatPolicy.upload_enabled,true);
+    page.once("dialog",dialog=>dialog.accept());
+    await page.getByRole("button",{name:"停止备份",exact:true}).click();
+    await page.getByText("备份状态：已停止",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"重新启动",exact:true}).click();
+    await page.getByText("备份状态：已启用",{exact:true}).waitFor();
+    await page.getByLabel("群组",{exact:true}).selectOption("6");
+    await page.getByLabel("搜索云存储",{exact:true}).fill("archive-122");
+    await page.getByLabel("云存储",{exact:true}).selectOption("622");
+    await page.getByLabel("搜索云存储",{exact:true}).fill("");
+    assert.equal(await page.getByLabel("云存储",{exact:true}).inputValue(),"622");
+    await page.getByLabel("备份范围",{exact:true}).selectOption("new");
+    await page.getByRole("checkbox",{name:"图片",exact:true}).uncheck();
+    await page.getByRole("button",{name:"保存并启动备份",exact:true}).click();
+    await page.getByText("已启用自动备份",{exact:true}).waitFor();
+    assert.equal(freshPolicy.backup_mode,"new");
+    assert.equal(freshPolicy.media_mask,30);
+    await page.getByRole("searchbox",{name:"搜索记录"}).fill("older-group-122");
+    await page.getByText("1–1 / 1（全库匹配）",{exact:true}).waitFor();
+    await page.getByLabel("群组",{exact:true}).selectOption("422");
+    await page.getByRole("button",{name:"保存并启动备份",exact:true}).waitFor();
+    await page.getByRole("button",{name:"重置筛选",exact:true}).click();
+    await page.getByText("1–25 / 125（全库匹配）",{exact:true}).waitFor();
+    await noOverflow(page,label+" backup controls");
+   }
    if(name==="Telegram 账号"){
     await page.getByLabel("账号备注").fill("Test account");
     await page.getByLabel("API ID",{exact:true}).fill("123");
