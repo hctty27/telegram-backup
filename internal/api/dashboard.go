@@ -38,12 +38,18 @@ func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional
    'accounts',(SELECT count(*) FROM telegram_accounts),
    'chats',(SELECT count(*) FROM backup_policies p JOIN telegram_chats c ON c.id=p.chat_id WHERE p.desired_state='running' AND c.enabled AND NOT (p.backup_mode='history' AND EXISTS(SELECT 1 FROM sync_checkpoints sc WHERE sc.chat_id=c.id AND sc.history_complete) AND NOT EXISTS(SELECT 1 FROM media_files f JOIN messages m ON m.id=f.message_id WHERE m.chat_id=c.id AND f.state<>'completed'))),
    'completed',(SELECT count(*) FROM media_files WHERE state='completed'),
-   'active',(SELECT count(*) FROM media_files WHERE cancelled_at IS NULL AND state IN ('downloading','uploading','verifying')),
+   'active',(SELECT count(DISTINCT f.id) FROM media_files f JOIN river_job j ON
+    (j.kind='media_download' AND j.args->>'media_id'=f.id::text) OR
+    (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=f.id AND p.id::text=j.args->>'replica_id'))
+    WHERE f.cancelled_at IS NULL AND j.state='running'),
    'failed',(SELECT count(*) FROM media_files WHERE cancelled_at IS NULL AND state IN ('failed','blocked')),
    'staged_bytes',(SELECT coalesce(sum(staged_bytes),0) FROM media_files),
    'verified_bytes',(SELECT coalesce(sum(m.expected_bytes),0) FROM media_files m WHERE m.state='completed')
   )`))
-  r.Get("/accounts",recordPageQuery(pool,`SELECT id::text,display_name,enabled,created_at FROM telegram_accounts`,"display_name","enabled::text"))
+  r.Get("/accounts",recordPageQuery(pool,`SELECT id::text,display_name,enabled,created_at,
+   CASE WHEN NOT enabled THEN 'disabled' WHEN flood_wait_until>now() AND flood_wait_until>=network_wait_until THEN 'telegram_rate_limit'
+   WHEN network_wait_until>now() THEN 'telegram_network' ELSE 'ready' END AS service_state,
+   CASE WHEN greatest(flood_wait_until,network_wait_until)>now() THEN greatest(flood_wait_until,network_wait_until) END AS cooldown_until_at FROM telegram_accounts`,"display_name","enabled::text"))
   r.Get("/chats",recordPageQuery(pool,`SELECT * FROM (SELECT c.id::text,c.title,c.peer_kind,c.enabled,p.remote_id::text,p.scan_interval_seconds,p.download_enabled,p.upload_enabled,p.stopped_at,p.desired_state,p.backup_mode,p.boundary_message_id,p.media_mask,
  (p.desired_state='paused' AND EXISTS(
  SELECT 1 FROM media_files pf JOIN messages pm ON pm.id=pf.message_id JOIN river_job pj ON
@@ -82,7 +88,9 @@ func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional
    ORDER BY (rj.state IN ('available','pending','running','retryable','scheduled')) DESC,(rj.state='running') DESC,rj.id DESC LIMIT 1) j ON true WHERE f.state<>'completed'`))
   r.Get("/archive",mediaPageQuery(pool,`SELECT f.id::text,f.filename,f.state,f.expected_bytes,f.updated_at,c.title AS chat_title FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE f.state='completed'`))
   for _,register:=range additional{register(r)}
-  r.Get("/storage",recordPageQuery(pool,`SELECT id::text,name,kind,enabled FROM storage_remotes`,"name","enabled::text"))
+  r.Get("/storage",recordPageQuery(pool,`SELECT id::text,name,kind,enabled,
+   CASE WHEN NOT enabled THEN 'disabled' WHEN cooldown_until>now() THEN cooldown_code ELSE 'ready' END AS service_state,
+   CASE WHEN cooldown_until>now() THEN cooldown_until END AS cooldown_until_at FROM storage_remotes`,"name","enabled::text"))
   })
   r.Post("/auth/login",auth.login)
   r.Post("/auth/logout",auth.logout)
