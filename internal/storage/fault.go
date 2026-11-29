@@ -65,3 +65,10 @@ func cooldownFor(code FaultCode) time.Duration {
 	default: return 0
 	}
 }
+
+// A non-empty prior cooldown code means the next serialized provider operation
+// is a recovery probe. A known network failure then reopens immediately.
+func networkFailureCount(previous int, probing bool) int {
+	if probing { return 3 }
+	return min(3, previous+1)
+}
