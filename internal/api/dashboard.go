@@ -47,7 +47,7 @@ func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional
    'verified_bytes',(SELECT coalesce(sum(m.expected_bytes),0) FROM media_files m WHERE m.state='completed')
   )`))
   r.Get("/accounts",recordPageQuery(pool,`SELECT id::text,display_name,enabled,created_at,
-   CASE WHEN NOT enabled THEN 'disabled' WHEN flood_wait_until>now() AND flood_wait_until>=network_wait_until THEN 'telegram_rate_limit'
+   CASE WHEN NOT enabled THEN 'disabled' WHEN auth_required THEN 'telegram_auth_required' WHEN flood_wait_until>now() AND flood_wait_until>=network_wait_until THEN 'telegram_rate_limit'
    WHEN network_wait_until>now() THEN 'telegram_network' ELSE 'ready' END AS service_state,
    CASE WHEN greatest(flood_wait_until,network_wait_until)>now() THEN greatest(flood_wait_until,network_wait_until) END AS cooldown_until_at FROM telegram_accounts`,"display_name","enabled::text"))
   r.Get("/chats",recordPageQuery(pool,`SELECT * FROM (SELECT c.id::text,c.title,c.peer_kind,c.enabled,p.remote_id::text,p.scan_interval_seconds,p.download_enabled,p.upload_enabled,p.stopped_at,p.desired_state,p.backup_mode,p.boundary_message_id,p.media_mask,
@@ -58,6 +58,7 @@ func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional
  WHEN p.backup_mode='new' THEN 'new_only'
  WHEN sc.history_complete THEN 'complete'
  WHEN p.desired_state NOT IN ('running','legacy_partial') OR NOT c.enabled OR NOT a.enabled OR NOT r.enabled THEN 'paused'
+ WHEN a.auth_required THEN 'auth_required'
  WHEN greatest(a.flood_wait_until,a.network_wait_until)>now() THEN 'cooldown'
  WHEN sc.history_backpressured THEN 'backpressure'
  WHEN sj.state='running' THEN 'scanning'
