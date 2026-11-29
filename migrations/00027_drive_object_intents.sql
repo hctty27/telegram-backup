@@ -9,6 +9,10 @@ CREATE TABLE drive_object_intents (
  object_id text NOT NULL,
  kind text NOT NULL CHECK(kind IN ('file','folder')),
  created_at timestamptz NOT NULL DEFAULT now(),
+ session_ciphertext bytea,
+ session_size bigint,
+ session_sha256 text,
+ CHECK ((session_ciphertext IS NULL AND session_size IS NULL AND session_sha256 IS NULL) OR (kind='file' AND session_ciphertext IS NOT NULL AND session_size IS NOT NULL AND session_size>0 AND session_sha256 IS NOT NULL AND length(session_sha256)=64)),
  PRIMARY KEY(remote_id,parent_id,object_name),
  UNIQUE(remote_id,object_id)
 );
