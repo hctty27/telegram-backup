@@ -16,6 +16,11 @@ import (
  "github.com/hctty27/telegram-backup/internal/monitor"
 )
 
+// ErrSourceMediaChanged means a successful message lookup did not find the
+// exact source attachment and expected size. Do not confuse it with a failed
+// request or an expired file reference.
+var ErrSourceMediaChanged=errors.New("media missing or changed since discovery")
+
 type Media struct{
  MessageID int
  GroupedID int64
@@ -152,7 +157,7 @@ func(s *Service)Fetch(ctx context.Context,account int64,peer tg.InputPeerClass,m
    _,err=c.Download(loc).WithSize(expected).WithVerify(true).WithOffset(offset).Stream(streamCtx,watch.Writer(w))
    return watch.Finish(streamCtx,err)
   }
-  return errors.New("media missing or changed since discovery")
+  return ErrSourceMediaChanged
  })
 }
 
