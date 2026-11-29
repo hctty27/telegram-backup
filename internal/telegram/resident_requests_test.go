@@ -158,3 +158,33 @@ func TestResidentCancelledPendingRequestDoesNotRun(t *testing.T) {
  if err:=awaitResidentResult(t,done);!errors.Is(err,context.Canceled){t.Fatal(err)}
  if calls.Load()!=1{t.Fatalf("unexpected callback count: %d",calls.Load())}
 }
+
+func TestResidentHistoryDoesNotBlockSecondDownload(t *testing.T) {
+ life,cancel:=context.WithCancel(context.Background())
+ defer cancel()
+ requests:=make(chan request)
+ entered:=make(chan struct{},3)
+ release:=make(chan struct{})
+ defer func(){select{case <-release:default:close(release)}}()
+ done:=make(chan error,1)
+ go func(){done<-serveRequests(life,requests,func(context.Context)bool{return true},func(req request)error{
+  entered<-struct{}{}
+  select{case <-release:return nil;case <-life.Done():return life.Err()}
+ })}()
+ // All three production call sites use authorizedConcurrent. The first
+ // download deliberately stays open while history and the second download
+ // enter; no wait for the first file to finish is acceptable.
+ first,scan,second:=testResidentRequest(life,true),testResidentRequest(life,true),testResidentRequest(life,true)
+ sendResidentRequest(t,requests,first)
+ awaitResidentSignal(t,entered)
+ sendResidentRequest(t,requests,scan)
+ awaitResidentSignal(t,entered)
+ sendResidentRequest(t,requests,second)
+ awaitResidentSignal(t,entered)
+ close(release)
+ for _,req:=range []request{first,scan,second}{
+  if err:=awaitResidentResult(t,req.result);err!=nil{t.Fatal(err)}
+ }
+ cancel()
+ if err:=awaitResidentResult(t,done);!errors.Is(err,context.Canceled){t.Fatal(err)}
+}
