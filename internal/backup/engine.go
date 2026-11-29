@@ -69,7 +69,7 @@ func(e *Engine)Schedule(ctx context.Context)error{
  rows,err:=tx.Query(ctx,`SELECT s.chat_id FROM sync_checkpoints s
  JOIN backup_policies p ON p.chat_id=s.chat_id JOIN telegram_chats c ON c.id=s.chat_id
  JOIN telegram_accounts a ON a.id=c.account_id JOIN storage_remotes r ON r.id=p.remote_id
- WHERE s.next_scan_at<=now() AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.enabled) AND c.enabled AND a.enabled AND r.enabled AND a.flood_wait_until<=now() AND a.network_wait_until<=now()
+ WHERE s.next_scan_at<=now() AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.enabled) AND c.enabled AND a.enabled AND r.enabled AND NOT a.auth_required AND a.flood_wait_until<=now() AND a.network_wait_until<=now()
  AND (p.backup_mode<>'history' OR NOT s.history_complete)
  AND NOT EXISTS(SELECT 1 FROM river_job j WHERE j.kind='telegram_sync'
  AND j.args->>'chat_id'=s.chat_id::text AND j.state IN ('available','pending','running','retryable','scheduled'))
