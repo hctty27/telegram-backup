@@ -62,3 +62,20 @@ func TestNetworkFailureThreshold(t *testing.T) {
 	if networkFailureCount(count, false) != 3 { t.Fatal("counter must saturate") }
 	if networkFailureCount(0, true) != 3 { t.Fatal("failed recovery probe must reopen immediately") }
 }
+
+func TestRecoveryDelayBounds(t *testing.T) {
+ for _,code:=range []FaultCode{RateLimited,NetworkFailure}{
+  for level:=0;level<=7;level++{
+   base:=min(15*time.Minute,time.Minute*time.Duration(1<<min(5,level)))
+   upper:=min(15*time.Minute,base+base/10)
+   for i:=0;i<50;i++{
+    got:=recoveryDelay(code,level)
+    if got<base||got>upper{t.Fatalf("%s level %d: %s outside [%s,%s]",code,level,got,base,upper)}
+   }
+  }
+ }
+ for _,code:=range []FaultCode{Authorization,QuotaExceeded}{
+  if got:=recoveryDelay(code,5);got!=15*time.Minute{t.Fatalf("%s: %s",code,got)}
+ }
+ if got:=recoveryDelay("",3);got!=0{t.Fatalf("unexpected unknown fault delay: %s",got)}
+}
