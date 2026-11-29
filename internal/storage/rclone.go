@@ -85,10 +85,13 @@ func(r *Rclone)UploadVerified(ctx context.Context,source,remote,key string)(Veri
  // Source is immutable by contract during this operation. The fixed
  // rclone version supplies an additional guard between inventory and copy.
  // No high-level automatic copy retry: a job retry runs preflight again.
- cmd:=r.command(ctx,"copyto",source,dest,"--immutable","--checksum","--retries","1","--low-level-retries","10","--use-json-log","--stats","1s","--stats-log-level","NOTICE")
- logs:=&statsWriter{report:func(n int64){monitor.Report(ctx,n)}}
+ copyCtx,watch:=monitor.WatchIdle(ctx,monitor.UploadIdleTimeout)
+ cmd:=r.command(copyCtx,"copyto",source,dest,"--immutable","--checksum","--retries","1","--low-level-retries","10","--use-json-log","--stats","1s","--stats-log-level","NOTICE")
+ logs:=&statsWriter{report:func(n int64){if n<=st.Size(){watch.Report(n)};monitor.Report(ctx,n)}}
  cmd.Stdout=io.Discard;cmd.Stderr=logs
- if err=cmd.Run();err!=nil{return result,logs.failure(ctx,"cloud upload failed")}
+ err=cmd.Run()
+ if err!=nil{err=logs.failure(copyCtx,"cloud upload failed")}
+ if err=watch.Finish(copyCtx,err);err!=nil{return result,err}
  matches,err=r.inventory(ctx,remote,parent,path.Base(key))
  if err!=nil{return result,err}
  return r.verifyObject(ctx,dest,matches,n,localSHA,localMD)
