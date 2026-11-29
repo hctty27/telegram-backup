@@ -51,6 +51,21 @@ func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional
    WHEN network_wait_until>now() THEN 'telegram_network' ELSE 'ready' END AS service_state,
    CASE WHEN greatest(flood_wait_until,network_wait_until)>now() THEN greatest(flood_wait_until,network_wait_until) END AS cooldown_until_at FROM telegram_accounts`,"display_name","enabled::text"))
   r.Get("/chats",recordPageQuery(pool,`SELECT * FROM (SELECT c.id::text,c.title,c.peer_kind,c.enabled,p.remote_id::text,p.scan_interval_seconds,p.download_enabled,p.upload_enabled,p.stopped_at,p.desired_state,p.backup_mode,p.boundary_message_id,p.media_mask,
+ coalesce(sc.history_complete,false) AS history_complete,
+ sc.history_before_id,sc.incremental_high_water,sc.history_scanned_messages,sc.scan_generation,
+ sc.updated_at AS checkpoint_updated_at,sc.next_scan_at,sc.last_scan_error,sc.last_scan_error_at,
+ CASE WHEN p.chat_id IS NULL THEN 'unconfigured'
+ WHEN p.backup_mode='new' THEN 'new_only'
+ WHEN sc.history_complete THEN 'complete'
+ WHEN p.desired_state NOT IN ('running','legacy_partial') OR NOT c.enabled OR NOT a.enabled OR NOT r.enabled THEN 'paused'
+ WHEN greatest(a.flood_wait_until,a.network_wait_until)>now() THEN 'cooldown'
+ WHEN sc.history_backpressured THEN 'backpressure'
+ WHEN sj.state='running' THEN 'scanning'
+ WHEN sj.state='retryable' OR (sj.state='scheduled' AND sj.attempted_at IS NOT NULL) THEN 'retry_wait'
+ WHEN sc.last_scan_error IS NOT NULL THEN 'scan_error'
+ ELSE 'waiting' END AS history_scan_state,
+ CASE WHEN greatest(a.flood_wait_until,a.network_wait_until)>now() THEN greatest(a.flood_wait_until,a.network_wait_until) END AS history_cooldown_until_at,
+ CASE WHEN sj.state IN ('scheduled','retryable') THEN sj.scheduled_at END AS scan_retry_at,
  (p.desired_state='paused' AND EXISTS(
  SELECT 1 FROM media_files pf JOIN messages pm ON pm.id=pf.message_id JOIN river_job pj ON
  ((pj.kind='media_download' AND pj.args->>'media_id'=pf.id::text) OR
@@ -61,7 +76,12 @@ func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional
  AND NOT EXISTS(SELECT 1 FROM media_files hf JOIN messages hm ON hm.id=hf.message_id WHERE hm.chat_id=c.id AND hf.state<>'completed')) AS history_backup_complete,
  EXISTS(SELECT 1 FROM media_files f JOIN messages m ON m.id=f.message_id JOIN river_job j ON
  ((j.kind='media_download' AND j.args->>'media_id'=f.id::text) OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas rp WHERE rp.media_id=f.id AND rp.id::text=j.args->>'replica_id')))
- WHERE m.chat_id=c.id AND f.cancelled_at IS NOT NULL AND j.state IN ('available','pending','running','retryable','scheduled')) AS cancellation_pending FROM telegram_chats c LEFT JOIN backup_policies p ON p.chat_id=c.id) AS chats`,"title",`CASE
+ WHERE m.chat_id=c.id AND f.cancelled_at IS NOT NULL AND j.state IN ('available','pending','running','retryable','scheduled')) AS cancellation_pending FROM telegram_chats c LEFT JOIN backup_policies p ON p.chat_id=c.id
+ LEFT JOIN sync_checkpoints sc ON sc.chat_id=c.id
+ LEFT JOIN telegram_accounts a ON a.id=c.account_id LEFT JOIN storage_remotes r ON r.id=p.remote_id
+ LEFT JOIN LATERAL(SELECT j.state,j.attempted_at,j.scheduled_at FROM river_job j WHERE j.kind='telegram_sync'
+ AND j.args->>'chat_id'=c.id::text AND j.state IN ('available','pending','running','retryable','scheduled')
+ ORDER BY j.id DESC LIMIT 1) sj ON true) AS chats`,"title",`CASE
  WHEN remote_id IS NULL THEN '未配置'
  WHEN desired_state='stopped' THEN CASE WHEN cancellation_pending THEN '停止中' ELSE '已停止' END
  WHEN desired_state='running' THEN CASE WHEN history_backup_complete THEN '已完成' ELSE '已启用' END
