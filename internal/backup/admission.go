@@ -16,6 +16,7 @@ const (
  ChatDownloadWindow = 4
  ChatDelayedDownloadLimit = 100
  HistoryPriorityAgeSeconds = 300
+ RecoveryAdmissionWindow = 1
 )
 
 // The application owns these job kinds and numeric JSON IDs. Count only
@@ -48,12 +49,16 @@ func ManualDownloadRoom(ctx context.Context,tx pgx.Tx,chat int64)(bool,error){
  settings,err:=LoadAdmissionSettings(ctx,tx);if err!=nil{return false,err}
  var allowed bool
  err=tx.QueryRow(ctx,`WITH active AS (`+activeJobsSQL+`), runnable AS (
- SELECT a.media_id,a.chat_id FROM active a JOIN backup_policies p ON p.chat_id=a.chat_id
+ SELECT a.media_id,a.chat_id,c.account_id FROM active a JOIN backup_policies p ON p.chat_id=a.chat_id
  JOIN telegram_chats c ON c.id=a.chat_id JOIN telegram_accounts t ON t.id=c.account_id
  WHERE a.kind='media_download' AND NOT (a.state IN ('retryable','scheduled') AND a.scheduled_at>now())
  AND t.enabled AND NOT t.auth_required AND t.flood_wait_until<=now() AND t.network_wait_until<=now()
  AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.download_enabled))
- SELECT count(DISTINCT media_id)<$2 AND count(DISTINCT media_id) FILTER(WHERE chat_id=$1)<$3 FROM runnable`,chat,settings.DownloadWindow,settings.ChatDownloadWindow).Scan(&allowed)
+ SELECT count(DISTINCT media_id)<$2 AND count(DISTINCT media_id) FILTER(WHERE chat_id=$1)<$3
+ AND (NOT EXISTS(SELECT 1 FROM telegram_chats c JOIN telegram_accounts t ON t.id=c.account_id WHERE c.id=$1
+ AND (t.network_wait_until>'-infinity'::timestamptz OR t.flood_wait_until>now()-interval '60 seconds'))
+ OR count(DISTINCT media_id) FILTER(WHERE account_id=(SELECT account_id FROM telegram_chats WHERE id=$1))<$4)
+ FROM runnable`,chat,settings.DownloadWindow,settings.ChatDownloadWindow,RecoveryAdmissionWindow).Scan(&allowed)
  return allowed,err
 }
 
@@ -72,17 +77,28 @@ func(e *Engine) admit(ctx context.Context,tx pgx.Tx)error{
  JOIN backup_policies p ON p.chat_id=a.chat_id
  JOIN telegram_chats c ON c.id=a.chat_id JOIN telegram_accounts t ON t.id=c.account_id
  WHERE a.kind='media_download' AND NOT (a.state IN ('retryable','scheduled') AND a.scheduled_at>now()) AND t.enabled AND NOT t.auth_required AND t.flood_wait_until<=now() AND t.network_wait_until<=now() AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.download_enabled)),
+ account_counts AS (
+ SELECT c.account_id,count(DISTINCT a.media_id) AS downloads FROM active a JOIN telegram_chats c ON c.id=a.chat_id
+ WHERE a.kind='media_download' AND NOT (a.state IN ('retryable','scheduled') AND a.scheduled_at>now()) GROUP BY c.account_id),
  candidates AS (
- SELECT f.id,m.chat_id,row_number() OVER(PARTITION BY m.chat_id ORDER BY
+ SELECT f.id,m.chat_id,c.account_id,
+ (t.network_wait_until>'-infinity'::timestamptz OR t.flood_wait_until>now()-interval '60 seconds') AS recovering,
+ row_number() OVER(PARTITION BY m.chat_id ORDER BY
  CASE WHEN f.discovered_live OR f.created_at<=now()-make_interval(secs=>$4) THEN 0 ELSE 1 END,f.id) AS rn
  FROM media_files f JOIN messages m ON m.id=f.message_id
  JOIN backup_policies p ON p.chat_id=m.chat_id
  JOIN telegram_chats c ON c.id=m.chat_id JOIN telegram_accounts t ON t.id=c.account_id
- WHERE t.enabled AND c.enabled AND NOT t.auth_required AND t.flood_wait_until<=now() AND t.network_wait_until<=now() AND NOT f.download_enqueued AND f.state='discovered' AND f.cancelled_at IS NULL AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.download_enabled)
- )
- SELECT c.id FROM candidates c LEFT JOIN counts a ON a.chat_id=c.chat_id
- WHERE coalesce(a.delayed,0)<$5 AND c.rn<=greatest(0,least($1-coalesce(a.n,0),$3-coalesce(a.downloads,0)))
- ORDER BY c.rn,coalesce(a.downloads,0),c.id LIMIT (SELECT n FROM global_capacity)`,HistoryHighWater,settings.DownloadWindow,settings.ChatDownloadWindow,settings.HistoryPriorityAgeSeconds,ChatDelayedDownloadLimit)
+ JOIN storage_remotes r ON r.id=p.remote_id
+ WHERE r.enabled AND r.cooldown_until<=now() AND t.enabled AND c.enabled AND NOT t.auth_required AND t.flood_wait_until<=now() AND t.network_wait_until<=now() AND NOT f.download_enqueued AND f.state='discovered' AND f.cancelled_at IS NULL AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.download_enabled)
+ ),
+ eligible AS (
+ SELECT c.*,coalesce(a.downloads,0) AS chat_downloads,
+ row_number() OVER(PARTITION BY c.account_id ORDER BY c.rn,coalesce(a.downloads,0),c.id) AS account_rank
+ FROM candidates c LEFT JOIN counts a ON a.chat_id=c.chat_id
+ WHERE coalesce(a.delayed,0)<$5 AND c.rn<=greatest(0,least($1-coalesce(a.n,0),$3-coalesce(a.downloads,0))))
+ SELECT c.id FROM eligible c LEFT JOIN account_counts ac ON ac.account_id=c.account_id
+ WHERE NOT c.recovering OR c.account_rank<=greatest(0,$6-coalesce(ac.downloads,0))
+ ORDER BY c.rn,c.chat_downloads,c.id LIMIT (SELECT n FROM global_capacity)`,HistoryHighWater,settings.DownloadWindow,settings.ChatDownloadWindow,settings.HistoryPriorityAgeSeconds,ChatDelayedDownloadLimit,RecoveryAdmissionWindow)
  if err!=nil{return err}
  var ids []int64
  for rows.Next(){var id int64;if err=rows.Scan(&id);err!=nil{rows.Close();return err};ids=append(ids,id)}
