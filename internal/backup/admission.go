@@ -33,7 +33,32 @@ const activeJobsSQL = `SELECT j.id,j.kind,j.state,j.scheduled_at,f.id AS media_i
 // Admit only as much durable work as each chat has room for. Discovery does not
 // insert jobs directly, so live events can be stored without overflowing River.
 // The single scheduler owns admission; existing jobs survive upgrades and pauses.
+// Serialize scheduler and administrator download admissions before either
+// acquires media locks. This is an application-owned transaction lock; River
+// still owns execution concurrency and due jobs can become runnable later.
+func LockDownloadAdmission(ctx context.Context,tx pgx.Tx)error{
+ _,err:=tx.Exec(ctx,"SELECT pg_advisory_xact_lock(7612943,1)")
+ return err
+}
+
+// Caller holds LockDownloadAdmission. Manual promotion must not bypass the
+// same runnable windows that normal discovery uses. Existing delayed jobs
+// do not count until due, so promotion needs a free slot as well.
+func ManualDownloadRoom(ctx context.Context,tx pgx.Tx,chat int64)(bool,error){
+ settings,err:=LoadAdmissionSettings(ctx,tx);if err!=nil{return false,err}
+ var allowed bool
+ err=tx.QueryRow(ctx,`WITH active AS (`+activeJobsSQL+`), runnable AS (
+ SELECT a.media_id,a.chat_id FROM active a JOIN backup_policies p ON p.chat_id=a.chat_id
+ JOIN telegram_chats c ON c.id=a.chat_id JOIN telegram_accounts t ON t.id=c.account_id
+ WHERE a.kind='media_download' AND NOT (a.state IN ('retryable','scheduled') AND a.scheduled_at>now())
+ AND t.enabled AND t.flood_wait_until<=now() AND t.network_wait_until<=now()
+ AND (p.desired_state='running' OR p.desired_state='legacy_partial' AND p.download_enabled))
+ SELECT count(DISTINCT media_id)<$2 AND count(DISTINCT media_id) FILTER(WHERE chat_id=$1)<$3 FROM runnable`,chat,settings.DownloadWindow,settings.ChatDownloadWindow).Scan(&allowed)
+ return allowed,err
+}
+
 func(e *Engine) admit(ctx context.Context,tx pgx.Tx)error{
+ if err:=LockDownloadAdmission(ctx,tx);err!=nil{return err}
  settings,err:=LoadAdmissionSettings(ctx,tx);if err!=nil{return err}
  // Keep the normal download queue shallow. Future delayed jobs release
  // admission capacity, but remain active for total history/backlog budgets.
