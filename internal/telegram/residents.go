@@ -111,7 +111,7 @@ func(r *Residents)run(ctx context.Context,id int64,c *resident){
   life,cancelLife:=context.WithCancel(life)
   gapDone:=make(chan error,1)
   go func(){err:=gaps.Run(life,client.API(),self.ID,updates.AuthOptions{});gapDone<-err;cancelLife()}()
-  defer func(){cancelLife();if gapErr:=<-gapDone;gapErr!=nil&&!errors.Is(gapErr,context.Canceled){result=gapErr}}()
+  defer func(){cancelLife();if gapErr:=<-gapDone;gapErr!=nil&&!errors.Is(gapErr,context.Canceled){var backoff *BackoffError;if !errors.As(result,&backoff){result=gapErr}}}()
   // Stop admission and cancel sibling downloads when an account-wide
   // backoff is published. Do not let the client exit until writers stop.
   requestLife,stopRequests:=context.WithCancelCause(life)
@@ -124,29 +124,42 @@ func(r *Residents)run(ctx context.Context,id int64,c *resident){
    err:=r.service.Pool.QueryRow(ctx,"SELECT network_wait_until='-infinity'::timestamptz AND flood_wait_until<=now() AND NOT auth_required FROM telegram_accounts WHERE id=$1 AND enabled",id).Scan(&healthy)
    return err==nil&&healthy
   },func(req request)error{
-   op,cancel:=context.WithCancel(req.ctx)
-   stop:=context.AfterFunc(requestLife,cancel)
-   defer func(){stop();cancel()}()
-   if err:=req.ctx.Err();err!=nil{return err}
-   if err:=requestLife.Err();err!=nil{return context.Cause(requestLife)}
+   op,cancel:=context.WithCancelCause(req.ctx)
+   stop:=context.AfterFunc(requestLife,func(){cancel(context.Cause(requestLife))})
+   defer func(){stop();cancel(nil)}()
+   // Admission and outcome publication share a mutex. Preflight cannot
+   // pass while a shared fault is being committed.
+   faultMu.Lock()
+   if err:=req.ctx.Err();err!=nil{faultMu.Unlock();return err}
+   if requestLife.Err()!=nil{faultMu.Unlock();return context.Cause(requestLife)}
    err:=r.service.checkBackoff(op,id)
-   if err==nil{
-    err=req.fn(op,client)
-    faultMu.Lock()
-    defer faultMu.Unlock()
-    if req.ctx.Err()==nil&&requestLife.Err()!=nil&&errors.Is(err,context.Canceled){
-     return context.Cause(requestLife)
-    }
-    if err==nil&&requestLife.Err()!=nil{return nil}
-    raw:=err
-    err=r.service.recordBackoff(id,err)
-    // A failure to persist a shared fault must not permit further RPCs.
-    _,flood:=tgerr.AsFloodWait(raw)
-    if (sharedNetworkFailure(raw)||flood||tgerr.Is(raw,"FLOOD_PREMIUM_WAIT")||authorizationLost(raw))&&err!=nil&&!errors.Is(err,raw){
-     stopRequests(err)
-    }
+   if err!=nil{
+    var backoff *BackoffError
+    if errors.As(err,&backoff){stopRequests(err)}
+    faultMu.Unlock()
+    if req.ctx.Err()==nil&&requestLife.Err()!=nil&&errors.Is(err,context.Canceled){return context.Cause(requestLife)}
+    return err
    }
-   if req.ctx.Err()==nil&&requestLife.Err()!=nil&&errors.Is(err,context.Canceled){return context.Cause(requestLife)}
+   faultMu.Unlock()
+   if requestLife.Err()!=nil{return context.Cause(requestLife)}
+   if err:=op.Err();err!=nil{return context.Cause(op)}
+   err=req.fn(op,client)
+   faultMu.Lock()
+   defer faultMu.Unlock()
+   // Finished successful streams remain valid. Sibling outcomes after
+   // shared shutdown must not clear or extend the original fault.
+   if requestLife.Err()!=nil{
+    if err==nil{return nil}
+    if req.ctx.Err()!=nil{return req.ctx.Err()}
+    return context.Cause(requestLife)
+   }
+   raw:=err
+   err=r.service.recordBackoff(id,err)
+   // A failure to persist a shared fault must stop further admission.
+   _,flood:=tgerr.AsFloodWait(raw)
+   if (sharedNetworkFailure(raw)||flood||tgerr.Is(raw,"FLOOD_PREMIUM_WAIT")||authorizationLost(raw))&&err!=nil&&!errors.Is(err,raw){
+    stopRequests(err)
+   }
    var backoff *BackoffError
    if errors.As(err,&backoff){stopRequests(err)}
    return err
