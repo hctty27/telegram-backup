@@ -250,8 +250,8 @@ func(e *Engine)Cleanup(ctx context.Context,a queue.CleanupArgs)error{
 func(e *Engine)ingest(ctx context.Context,tx pgx.Tx,chatID,account int64,kind string,peerID,remote int64,m tgservice.Media,live bool)error{
  var err error
   var message,media,replica int64
-  err=tx.QueryRow(ctx,`INSERT INTO messages(chat_id,telegram_message_id,sent_at) VALUES($1,$2,$3)
-  ON CONFLICT(chat_id,telegram_message_id) DO UPDATE SET sent_at=EXCLUDED.sent_at RETURNING id`,chatID,m.MessageID,m.Date).Scan(&message)
+  err=tx.QueryRow(ctx,`INSERT INTO messages(chat_id,telegram_message_id,sent_at,grouped_id,message_text) VALUES($1,$2,$3,$4,$5)
+  ON CONFLICT(chat_id,telegram_message_id) DO UPDATE SET sent_at=EXCLUDED.sent_at,grouped_id=EXCLUDED.grouped_id,message_text=EXCLUDED.message_text RETURNING id`,chatID,m.MessageID,m.Date,m.GroupedID,m.Text).Scan(&message)
   if err!=nil{return err}
   // A photo's variant is part of its historical key. Do not create another
   // archive object for the same photo merely because selection changed.
