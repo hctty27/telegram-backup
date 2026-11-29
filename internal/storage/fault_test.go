@@ -1,0 +1,50 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestProviderDiagnostics(t *testing.T) {
+	cases := []struct{ message string; code FaultCode }{
+		{"googleapi: Error 403: Rate Limit Exceeded, rateLimitExceeded", RateLimited},
+		{"googleapi: Error 429: Too Many Requests", RateLimited},
+		{"googleapi: Error 401: Unauthorized", Authorization},
+		{"oauth2: cannot fetch token: invalid_grant", Authorization},
+		{"googleapi: Error 403: Storage quota exceeded, storageQuotaExceeded", QuotaExceeded},
+		{"googleapi: Error 403: Forbidden", ""},
+		{"unrelated path rateLimitExceeded", ""},
+	}
+	for _, tc := range cases {
+		if got := classifyProviderMessage(tc.message); got != tc.code {
+			t.Errorf("classification: got %q want %q", got, tc.code)
+		}
+	}
+	if cooldownFor(RateLimited) != time.Minute || cooldownFor(Authorization) != 15*time.Minute || cooldownFor(QuotaExceeded) != 15*time.Minute || cooldownFor("") != 0 {
+		t.Fatal("unexpected cooldown policy")
+	}
+}
+
+func TestProviderLogSafety(t *testing.T) {
+	w := &statsWriter{}
+	_, _ = w.Write([]byte(`{"level":"error","msg":"googleapi: Error 429: Too Many Requests, secret-token-123"}`))
+	err := w.failure(context.Background(), "cloud upload failed")
+	var provider *ProviderError
+	if !errors.As(err, &provider) || provider.Code != RateLimited || strings.Contains(err.Error(), "secret-token-123") {
+		t.Fatalf("unexpected safe error: %v", err)
+	}
+	w = &statsWriter{}
+	_, _ = w.Write([]byte(strings.Repeat("x", 70<<10) + "\n"))
+	_, _ = w.Write([]byte("{\"level\":\"error\",\"msg\":\"oauth2: invalid_grant\"}\n"))
+	if err := w.failure(context.Background(), "upload failed"); !errors.As(err, &provider) || provider.Code != Authorization {
+		t.Fatalf("expected authorization classification: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if !errors.Is(w.failure(ctx, "upload failed"), context.Canceled) {
+		t.Fatal("cancellation must take precedence")
+	}
+}
