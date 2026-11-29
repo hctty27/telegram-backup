@@ -2,6 +2,7 @@ package backup
 
 import(
  "context"
+ "errors"
  "crypto/sha256"
  "encoding/hex"
  "io"
@@ -18,6 +19,7 @@ import(
  "github.com/hctty27/telegram-backup/internal/storage"
  tgservice "github.com/hctty27/telegram-backup/internal/telegram"
  "github.com/jackc/pgx/v5/pgxpool"
+ "github.com/riverqueue/river"
 )
 
 type sourceStub struct{}
@@ -144,6 +146,12 @@ func TestDurablePipeline(t *testing.T){
  if _,err=pool.Exec(ctx,"UPDATE backup_policies SET download_enabled=true,desired_state='running' WHERE chat_id=$1",chat);err!=nil{t.Fatal(err)}
  if err=e.Schedule(ctx);err!=nil{t.Fatal(err)}
  if err=pool.QueryRow(ctx,"SELECT download_enqueued FROM media_files WHERE id=$1",media).Scan(&admitted);err!=nil||!admitted{t.Fatalf("resume admission: %v %v",admitted,err)}
+ // A source identity mismatch is terminal to automatic retries, not a
+ // user cancellation. The durable stage remains eligible for manual retry.
+ var terminal *river.JobCancelError
+ if failure:=e.recordTransferFailure(ctx,media,"download",tgservice.ErrSourceMediaChanged);!errors.As(failure,&terminal){t.Fatalf("expected terminal source error: %v",failure)}
+ var operatorCancelled bool
+ if err=pool.QueryRow(ctx,"SELECT cancelled_at IS NOT NULL,coalesce(last_error,'') FROM media_files WHERE id=$1",media).Scan(&operatorCancelled,&diagnostic);err!=nil||operatorCancelled||!strings.Contains(diagnostic,"SOURCE_MEDIA_CHANGED"){t.Fatalf("source error state: cancelled=%v error=%s err=%v",operatorCancelled,diagnostic,err)}
  if err=e.Download(ctx,queue.DownloadArgs{MediaID:media});err!=nil{t.Fatal(err)}
  var local,state string
  if err=pool.QueryRow(ctx,"SELECT local_path,state FROM media_files WHERE id=$1",media).Scan(&local,&state);err!=nil||state!="downloaded"{t.Fatalf("staging: %s %v",state,err)}
@@ -162,7 +170,7 @@ func TestDurablePipeline(t *testing.T){
  if _,err=os.Stat(local);!os.IsNotExist(err){t.Fatal("local file not removed after verification")}
  if err=pool.QueryRow(ctx,"SELECT state FROM media_files WHERE id=$1",media).Scan(&state);err!=nil||state!="completed"{t.Fatalf("cleanup: %s %v",state,err)}
  if err=e.recordTransferFailure(ctx,media,"upload",context.DeadlineExceeded);err==nil{t.Fatal("diagnostic returned success")}
- if err=pool.QueryRow(ctx,"SELECT count(*) FROM transfer_error_history WHERE media_id=$1",media).Scan(&logged);err!=nil||logged!=1{t.Fatalf("completed task recorded stale failure: %d %v",logged,err)}
+ if err=pool.QueryRow(ctx,"SELECT count(*) FROM transfer_error_history WHERE media_id=$1",media).Scan(&logged);err!=nil||logged!=2{t.Fatalf("completed task recorded stale failure: %d %v",logged,err)}
  // Discover an album across two transactions and midnight, after labels change.
  album:=event;album.Media.MessageID=43;album.Media.GroupedID=900;album.Media.Date=time.Date(2026,11,28,15,59,59,0,time.UTC)
  if err=e.IngestLive(ctx,album);err!=nil{t.Fatal(err)}
