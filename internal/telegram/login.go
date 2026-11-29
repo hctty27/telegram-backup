@@ -131,7 +131,7 @@ func(m *LoginManager)finish(a *attempt,err error,expired bool){
  if err!=nil{
   status.State="failed";status.Error=loginError(err)
   var backoff *BackoffError
-  if errors.As(err,&backoff){status.Error="rate_limited";status.RetryAt=time.Now().Add(backoff.Wait)}
+  if errors.As(err,&backoff){if backoff.Auth{status.Error="reauthorization_required"}else{status.Error="rate_limited";status.RetryAt=time.Now().Add(backoff.Wait)}}
   if a.cancelling{status.State="cancelled";status.Error=""}else if expired{status.State="expired";status.Error="timeout"}
  }
  // Do not allow a new attempt until the previous client and resident suspension
@@ -145,7 +145,7 @@ func(m *LoginManager)run(ctx context.Context,id int64,a *attempt,phone string){
  if m.service.Residents!=nil{resume:=m.service.Residents.Suspend(id);defer resume()}
  dispatcher:=tg.NewUpdateDispatcher()
  loggedIn:=qrlogin.OnLoginToken(&dispatcher)
- err=m.service.Run(ctx,id,dispatcher,func(ctx context.Context,c *gotd.Client)error{
+ err=m.service.run(ctx,id,dispatcher,true,func(ctx context.Context,c *gotd.Client)error{
   status,err:=c.Auth().Status(ctx);if err!=nil{return err}
   if !status.Authorized{
    if a.method=="phone"{
@@ -164,7 +164,7 @@ func(m *LoginManager)run(ctx context.Context,id int64,a *attempt,phone string){
   }
   user,err:=c.Self(ctx);if err!=nil{return err}
   if user.Bot{return errors.New("user account required")}
-  tag,err:=m.service.Pool.Exec(ctx,"UPDATE telegram_accounts SET telegram_user_id=$2,enabled=true WHERE id=$1 AND (telegram_user_id IS NULL OR telegram_user_id=$2)",id,user.ID)
+  tag,err:=m.service.Pool.Exec(ctx,"UPDATE telegram_accounts SET telegram_user_id=$2,enabled=true,auth_required=false WHERE id=$1 AND (telegram_user_id IS NULL OR telegram_user_id=$2)",id,user.ID)
   if err!=nil{return err};if tag.RowsAffected()!=1{return errIdentityChanged};return nil
  })
 }
