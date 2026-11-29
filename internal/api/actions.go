@@ -328,36 +328,42 @@ func(a *Actions)Routes(r chi.Router){
   if err=tx.QueryRow(r.Context(),`SELECT c.id FROM telegram_chats c JOIN messages m ON m.chat_id=c.id JOIN media_files f ON f.message_id=m.id WHERE f.id=$1 FOR UPDATE OF c`,id).Scan(&chatID);err!=nil{fail(w);return}
   var stopped bool
   if err=tx.QueryRow(r.Context(),"SELECT stopped_at IS NOT NULL FROM backup_policies WHERE chat_id=$1",chatID).Scan(&stopped);err!=nil{fail(w);return}
-  if stopped{http.Error(w,"restart backup before retrying cancelled tasks",409);return}
+  if stopped{http.Error(w,"retry_group_stopped",409);return}
   var state string;var cancelled,enqueued bool
   if err=tx.QueryRow(r.Context(),"SELECT state,cancelled_at IS NOT NULL,download_enqueued FROM media_files WHERE id=$1 FOR UPDATE",id).Scan(&state,&cancelled,&enqueued);err!=nil||state=="completed"||state=="blocked"{fail(w);return}
   // A manual retry must respect the same provider and policy gates as a
   // scheduled retry. Worker-side gates remain authoritative if state changes.
-  var allowed bool
+  var blockedReason string
   err=tx.QueryRow(r.Context(),`SELECT CASE
-   WHEN $2='cleanup_pending' THEN true
-   WHEN $2 IN ('discovered','downloading','retry_wait') THEN
-    (p.desired_state='running' OR (p.desired_state='legacy_partial' AND p.download_enabled))
-    AND c.enabled AND t.enabled AND NOT t.auth_required AND t.flood_wait_until<=now() AND t.network_wait_until<=now()
-    AND EXISTS(SELECT 1 FROM storage_remotes sr WHERE sr.id=p.remote_id AND sr.enabled AND sr.cooldown_until<=now())
-   WHEN $2 IN ('downloaded','uploading','verifying') THEN
-    (p.desired_state='running' OR (p.desired_state='legacy_partial' AND p.upload_enabled))
-    AND NOT EXISTS(SELECT 1 FROM media_replicas rp JOIN storage_remotes sr ON sr.id=rp.remote_id
-     WHERE rp.media_id=$3 AND rp.state<>'verified' AND (NOT sr.enabled OR sr.cooldown_until>now()))
-   ELSE false END FROM backup_policies p JOIN telegram_chats c ON c.id=p.chat_id
-   JOIN telegram_accounts t ON t.id=c.account_id WHERE p.chat_id=$1`,chatID,state,id).Scan(&allowed)
+   WHEN $2='cleanup_pending' THEN ''
+   WHEN $2 IN ('discovered','downloading','retry_wait') THEN CASE
+    WHEN NOT (p.desired_state='running' OR (p.desired_state='legacy_partial' AND p.download_enabled)) OR NOT c.enabled THEN 'retry_group_paused'
+    WHEN NOT t.enabled THEN 'retry_account_disabled'
+    WHEN t.auth_required THEN 'retry_telegram_auth'
+    WHEN t.flood_wait_until>now() THEN 'retry_telegram_rate_limit'
+    WHEN t.network_wait_until>now() THEN 'retry_telegram_network'
+    WHEN NOT EXISTS(SELECT 1 FROM storage_remotes sr WHERE sr.id=p.remote_id AND sr.enabled) THEN 'retry_storage_disabled'
+    WHEN EXISTS(SELECT 1 FROM storage_remotes sr WHERE sr.id=p.remote_id AND sr.cooldown_until>now()) THEN 'retry_storage_cooldown'
+    ELSE '' END
+   WHEN $2 IN ('downloaded','uploading','verifying') THEN CASE
+    WHEN NOT (p.desired_state='running' OR (p.desired_state='legacy_partial' AND p.upload_enabled)) THEN 'retry_group_paused'
+    WHEN EXISTS(SELECT 1 FROM media_replicas rp JOIN storage_remotes sr ON sr.id=rp.remote_id WHERE rp.media_id=$3 AND rp.state<>'verified' AND NOT sr.enabled) THEN 'retry_storage_disabled'
+    WHEN EXISTS(SELECT 1 FROM media_replicas rp JOIN storage_remotes sr ON sr.id=rp.remote_id WHERE rp.media_id=$3 AND rp.state<>'verified' AND sr.cooldown_until>now()) THEN 'retry_storage_cooldown'
+    ELSE '' END
+   ELSE 'retry_stage_invalid' END FROM backup_policies p JOIN telegram_chats c ON c.id=p.chat_id
+   JOIN telegram_accounts t ON t.id=c.account_id WHERE p.chat_id=$1`,chatID,state,id).Scan(&blockedReason)
   if err!=nil{fail(w);return}
-  if !allowed{http.Error(w,"retry blocked by backup policy or provider cooldown",409);return}
+  if blockedReason!=""{http.Error(w,blockedReason,409);return}
   if (state=="discovered"||state=="downloading"||state=="retry_wait")&&!(cancelled&&!enqueued&&state=="discovered"){
    room,err:=backup.ManualDownloadRoom(r.Context(),tx,chatID)
    if err!=nil{fail(w);return}
-   if !room{http.Error(w,"download admission window full; retry later",409);return}
+   if !room{http.Error(w,"retry_window_full",409);return}
   }
   // Never recreate work while an active job exists. A single delayed job
   // can be promoted through River's transactional retry API, preserving ID.
   active,err:=activeMediaJob(r.Context(),tx,id);if err!=nil{fail(w);return}
   if active{
-   if cancelled{http.Error(w,"task still active",409);return}
+   if cancelled{http.Error(w,"retry_task_active",409);return}
    var jobID int64
    err=tx.QueryRow(r.Context(),`SELECT j.id FROM river_job j WHERE
     j.state IN ('retryable','scheduled') AND j.attempted_at IS NOT NULL AND j.scheduled_at>now()
@@ -365,14 +371,14 @@ func(a *Actions)Routes(r chi.Router){
     OR (j.kind='media_upload' AND $2 IN ('downloaded','uploading','verifying') AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.state<>'verified' AND p.id::text=j.args->>'replica_id'))
     OR (j.kind='media_cleanup' AND $2='cleanup_pending' AND j.args->>'media_id'=$1::bigint::text))
     ORDER BY j.id LIMIT 1 FOR UPDATE OF j`,id,state).Scan(&jobID)
-   if errors.Is(err,pgx.ErrNoRows){http.Error(w,"task still active",409);return}
+   if errors.Is(err,pgx.ErrNoRows){http.Error(w,"retry_task_active",409);return}
    if err!=nil{fail(w);return}
    var count int
    err=tx.QueryRow(r.Context(),`SELECT count(*) FROM river_job j WHERE j.state IN ('available','pending','running','retryable','scheduled')
     AND ((j.kind IN ('media_download','media_cleanup') AND j.args->>'media_id'=$1::bigint::text)
     OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id')))`,id).Scan(&count)
    if err!=nil{fail(w);return}
-   if count!=1{http.Error(w,"multiple active stages; wait for automatic retry",409);return}
+   if count!=1{http.Error(w,"retry_multiple_active",409);return}
    if _,err=a.Engine.Jobs.JobRetryTx(r.Context(),tx,jobID);err!=nil{fail(w);return}
    if tx.Commit(r.Context())!=nil{fail(w);return}
    reply(w,map[string]bool{"ok":true});return
@@ -404,17 +410,17 @@ func(a *Actions)Routes(r chi.Router){
     for _,replica:=range ids{if err=queue.EnqueueTx(r.Context(),a.Engine.Jobs,tx,queue.UploadArgs{ReplicaID:replica});err!=nil{fail(w);return}}
    case "cleanup_pending":
     if err=queue.EnqueueTx(r.Context(),a.Engine.Jobs,tx,queue.CleanupArgs{MediaID:id});err!=nil{fail(w);return}
-   default:http.Error(w,"stage cannot be retried",409);return
+   default:http.Error(w,"retry_stage_invalid",409);return
    }
    // River uniqueness can return an old job without inserting new work.
    // Do not clear durable cancellation or report success unless an active
    // stage exists after insertion, inside this same transaction.
    active,err=activeMediaJob(r.Context(),tx,id);if err!=nil{fail(w);return}
-   if !active{http.Error(w,"queue did not admit retry",409);return}
+   if !active{http.Error(w,"retry_queue_rejected",409);return}
    if _,err=tx.Exec(r.Context(),"UPDATE media_files SET cancelled_at=NULL,updated_at=now() WHERE id=$1",id);err!=nil{fail(w);return}
    if tx.Commit(r.Context())!=nil{fail(w);return};reply(w,map[string]bool{"ok":true});return
   }
-  if err!=nil{http.Error(w,"no discarded job to retry",409);return}
+  if err!=nil{http.Error(w,"retry_no_terminal_job",409);return}
   if _,err=a.Engine.Jobs.JobRetryTx(r.Context(),tx,jobID);err!=nil{fail(w);return}
   if cancelled{if _,err=tx.Exec(r.Context(),"UPDATE media_files SET cancelled_at=NULL,updated_at=now() WHERE id=$1",id);err!=nil{fail(w);return}}
   if tx.Commit(r.Context())!=nil{fail(w);return};reply(w,map[string]bool{"ok":true})
