@@ -57,7 +57,9 @@ func ManualDownloadRoom(ctx context.Context,tx pgx.Tx,chat int64)(bool,error){
  SELECT count(DISTINCT media_id)<$2 AND count(DISTINCT media_id) FILTER(WHERE chat_id=$1)<$3
  AND (NOT EXISTS(SELECT 1 FROM telegram_chats c JOIN telegram_accounts t ON t.id=c.account_id WHERE c.id=$1
  AND (t.network_wait_until>'-infinity'::timestamptz OR t.flood_wait_until>now()-interval '60 seconds'))
- OR count(DISTINCT media_id) FILTER(WHERE account_id=(SELECT account_id FROM telegram_chats WHERE id=$1))<$4)
+ OR (SELECT count(DISTINCT a.media_id) FROM active a JOIN telegram_chats c ON c.id=a.chat_id
+ WHERE c.account_id=(SELECT account_id FROM telegram_chats WHERE id=$1)
+ AND a.kind='media_download' AND NOT (a.state IN ('retryable','scheduled') AND a.scheduled_at>now()))<$4)
  FROM runnable`,chat,settings.DownloadWindow,settings.ChatDownloadWindow,RecoveryAdmissionWindow).Scan(&allowed)
  return allowed,err
 }
