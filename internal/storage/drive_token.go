@@ -51,9 +51,13 @@ func parseDriveCredentials(name string,raw []byte)(driveCredentials,error){
   default:if v!=""{return c,errors.New("unsupported managed Drive option")}
   }
  }
- if !seen["type"]||!seen["scope"]||ValidateDriveCredentials(c.config)!=nil||json.Unmarshal([]byte(c.config.Token),&c.token)!=nil||c.token.Access==""||c.token.Refresh==""||!strings.EqualFold(c.token.Type,"Bearer")||strings.ContainsAny(c.token.Access,"\r\n"){
+ if !seen["type"]||!seen["scope"]||ValidateDriveCredentials(c.config)!=nil||json.Unmarshal([]byte(c.config.Token),&c.token)!=nil||c.token.Access==""||c.token.Refresh==""||strings.ContainsAny(c.token.Access,"\r\n"){
   return c,errors.New("invalid managed Drive credentials")
  }
+ // Older imported rclone OAuth tokens may omit token_type; Go OAuth2
+ // defaults that field to Bearer. Preserve that established behavior.
+ if c.token.Type==""{c.token.Type="Bearer"}
+ if !strings.EqualFold(c.token.Type,"Bearer"){return c,errors.New("invalid managed Drive token type")}
  return c,nil
 }
 func(c driveCredentials)fresh(now time.Time)bool{
