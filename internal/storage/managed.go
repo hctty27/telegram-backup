@@ -50,9 +50,9 @@ func driveINI(c DriveConfig)([]byte,error){
  return []byte(fmt.Sprintf("[%s]\ntype = drive\nclient_id = %s\nclient_secret = %s\nscope = drive\ntoken = %s\nroot_folder_id = %s\n",c.Name,c.ClientID,c.ClientSecret,normalized,c.RootFolderID)),nil
 }
 
-// Managed stores one encrypted rclone INI per remote. Each invocation uses a
-// private directory on tmpfs and persists refreshed OAuth tokens even when
-// an upload fails. Serializing by name avoids stale-token write races.
+// Managed preserves the encrypted Drive INI credential format for upgrades.
+// Native uploads share a credential/fault gate and independent data sessions.
+// rclone remains available for initial authorization and connection checks.
 type Managed struct{
  Pool *pgxpool.Pool
  Box *security.Box
@@ -60,7 +60,6 @@ type Managed struct{
  mu sync.Mutex
  gates map[string]chan struct{}
  drivePaths drivePathGate
- ParallelDrive bool
 }
 func(m *Managed)lock(ctx context.Context,name string)(func(),error){
  m.mu.Lock()
@@ -165,12 +164,10 @@ func(m *Managed)withRemote(ctx context.Context,name string,fn func(*Rclone)error
 func(m *Managed)TestRemote(ctx context.Context,name string)error{
  return m.withRemote(ctx,name,func(r *Rclone)error{return r.TestRemote(ctx,name)})
 }
-func(m *Managed)UploadVerified(ctx context.Context,source,name,key string)(v Verified,err error){
- // Hashing is local and can overlap across upload workers. Native Drive
- // holds the remote gate only for credentials and short metadata operations;
- // legacy rclone remains serialized and must not bypass native intents.
- p,err:=prepareUpload(ctx,source,name,key);if err!=nil{return v,err}
- if m.ParallelDrive{return m.uploadDriveParallel(ctx,p)}
- err=m.withRemote(ctx,name,func(r *Rclone)error{var e error;v,e=r.uploadPrepared(ctx,p);return e})
- return v,err
+func(m *Managed)UploadVerified(ctx context.Context,source,name,key string)(Verified,error){
+ // The managed Drive backend has a single production upload path. The
+ // configured River upload workers determine file-level concurrency.
+ // Do not fall back to rclone: it cannot honor persisted object intents.
+ p,err:=prepareUpload(ctx,source,name,key);if err!=nil{return Verified{},err}
+ return m.uploadDriveParallel(ctx,p)
 }
