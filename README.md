@@ -48,7 +48,7 @@ TGB_DOWNLOAD_WORKERS=5
 TGB_UPLOAD_WORKERS=2
 ```
 
-两个参数均默认为 2，范围为 1–16。主 `docker-compose.yml` 显式将它们传入 app 容器。已有部署如果只拉取过镜像而未更新 Compose 文件，请先同步仓库的主 Compose 文件（Git 部署执行 `git pull --ff-only origin main`；手工部署则更新主 Compose 文件并保留原 `.env`、`data/` 和本地网络/端口 override）。
+两个参数均默认为 2，范围为 1–16。主 `docker-compose.yml` 显式将它们传入 app 容器。上传并发控制的是不同文件之间的并行度，不会直接提高单个文件的链路速度；如果服务器 CPU、内存仍有余量且 Drive 没有返回限流，可将 `TGB_UPLOAD_WORKERS` 从 2 逐步试到 3 或 4，观察总吞吐和失败率，不建议直接调到上限。已有部署如果只拉取过镜像而未更新 Compose 文件，请先同步仓库的主 Compose 文件（Git 部署执行 `git pull --ff-only origin main`；手工部署则更新主 Compose 文件并保留原 `.env`、`data/` 和本地网络/端口 override）。
 
 ```sh
 docker compose config | grep -E 'TGB_(DOWNLOAD|UPLOAD)_WORKERS:'
