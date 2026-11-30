@@ -49,3 +49,30 @@ func TestValidateRcloneIntent(t *testing.T) {
 		})
 	}
 }
+
+func TestRcloneFolderNeedsCreate(t *testing.T) {
+	tests := []struct {
+		name     string
+		intentID string
+		matches  []driveObject
+		want     bool
+		wantErr  bool
+	}{
+		{name: "new folder is created even when unrelated native file intents exist", want: true},
+		{name: "existing legacy folder is reused", matches: []driveObject{{ID: "legacy-folder"}}},
+		{name: "matching native folder is reused", intentID: "native-folder", matches: []driveObject{{ID: "native-folder"}}},
+		{name: "reserved but missing native folder is not replaced", intentID: "native-folder", wantErr: true},
+		{name: "conflicting folder identity is rejected", intentID: "native-folder", matches: []driveObject{{ID: "other-folder"}}, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := rcloneFolderNeedsCreate(tc.intentID, tc.matches)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("rcloneFolderNeedsCreate() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if err == nil && got != tc.want {
+				t.Fatalf("rcloneFolderNeedsCreate() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

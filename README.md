@@ -33,7 +33,7 @@ docker compose ps
 3. 刷新群组，选择目标云存储，启用策略。首次扫描历史，之后实时监听及增量补偿。
 4. 先用专门测试群验证文件内容、重启恢复和上传校验后本地清理，再扩大备份范围。
 
-Google Drive 默认使用原生 Drive API 上传，`TGB_UPLOAD_ENGINE` 可选 `native`（默认）或 `rclone`。native 使用加密持久化的可恢复上传会话、Drive 确认偏移和持久化文件/目录 ID；rclone 恢复旧版 `copyto` 上传，并通过同一云盘锁串行执行。`TGB_UPLOAD_WORKERS` 独立控制 River 文件级 Worker 并发：native 可并行处理不同文件，rclone 对同一云盘实际仍为单文件传输。两种方式都保留上传后完整性校验，校验成功后才清理本地文件。rclone 启动上传前会核对已有 native 对象意图：若目标已预留 native 文件 ID 但 Drive 尚未出现该对象，rclone 会拒绝接管，必须切回 native 让它按原 ID/断点恢复；若目标对象已存在，则要求 Drive 对象 ID 与持久化 ID 一致，并由 rclone 再次校验内容。切换引擎需重建 app 容器，不会删除数据库、云端文件或断点。
+Google Drive 默认使用原生 Drive API 上传，`TGB_UPLOAD_ENGINE` 可选 `native`（默认）或 `rclone`。native 使用加密持久化的可恢复上传会话、Drive 确认偏移和持久化文件/目录 ID；rclone 恢复旧版 `copyto` 上传，并通过同一云盘锁串行执行。`TGB_UPLOAD_WORKERS` 独立控制 River 文件级 Worker 并发：native 可并行处理不同文件，rclone 对同一云盘实际仍为单文件传输。两种方式都保留上传后完整性校验，校验成功后才清理本地文件。rclone 启动上传前会核对已有 native 对象意图：若目标已预留 native 文件 ID 但 Drive 尚未出现该对象，rclone 会拒绝接管，必须切回 native 让它按原 ID/断点恢复；若目标对象已存在，则要求 Drive 对象 ID 与持久化 ID 一致，并由 rclone 再次校验内容。rclone 模式下缺失的父目录由原生 Drive API 创建并持久化目录 ID，不会因为云盘中存在其他已完成的 native 文件意图而阻止新目录创建。切换引擎需重建 app 容器，不会删除数据库、云端文件或断点。
 
 新发现的媒体按消息归档：`TelegramBackup/账号名称_ID/会话名称_类型-ID/YYYY-MM-DD/HHMMSS_album_GroupedID/消息ID-媒体ID-文件名`；独立消息使用 `HHMMSS_msg_MessageID`。采用 UTC+8，账号、会话名称及媒体组目录首次确定后保持不变；同组跨天或乱序补录仍使用首次归档目录。历史和实时消息共用规则。已有副本路径不迁移、不重传，旧媒体组若部分已备份则可能分布于旧、新目录。当前只归档媒体，不生成正文或元数据文件。新发现的普通图片优先选择未裁剪的最大像素面积版本（同分辨率优先较大文件，渐进式图片使用完整字节数）；原图文件、视频及其他附件下载完整文档。旧图片归档及已发现任务保持原版本，不自动重传或覆盖；Telegram 已压缩的图片不能恢复为发送端原图。
 

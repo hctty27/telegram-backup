@@ -77,6 +77,14 @@ func (m *Managed) validateRcloneTarget(ctx context.Context, d *driveHTTP, p prep
 	if err != nil {
 		return false, err
 	}
+	// Match native's namespace gate so concurrent uploads cannot race while
+	// resolving or creating a shared parent directory.
+	release, err := m.lock(ctx, "\x00namespace:"+p.remote)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+
 	rootObject, err := d.get(ctx, root)
 	if err != nil {
 		return false, err
@@ -97,24 +105,19 @@ func (m *Managed) validateRcloneTarget(ctx context.Context, d *driveHTTP, p prep
 		if err != nil {
 			return false, err
 		}
-		if err := validateRcloneIntent(intentID, "folder", matches); err != nil {
+		create, err := rcloneFolderNeedsCreate(intentID, matches)
+		if err != nil {
 			return false, err
 		}
-		if len(matches) == 0 {
-			// If a parent path has disappeared, its former ID cannot be
-			// reconstructed from the path alone. Do not let rclone create a
-			// replacement while native file intents may still reference it.
-			var hasFileIntents bool
-			if err := m.Pool.QueryRow(ctx,
-				"SELECT EXISTS(SELECT 1 FROM drive_object_intents WHERE remote_id=$1 AND kind='file')",
-				remoteID,
-			).Scan(&hasFileIntents); err != nil {
-				return false, errors.New("could not inspect Drive file intents")
+		if create {
+			// Create missing parents through the native API so their IDs are
+			// persisted before the rclone file transfer begins. Unrelated
+			// completed native file intents must not block new directories.
+			parent, err = m.resolveDriveFolder(ctx, d, remoteID, parent, name)
+			if err != nil {
+				return false, err
 			}
-			if hasFileIntents {
-				return false, errors.New("native Drive file intents exist; use native engine to create missing parent folders safely")
-			}
-			return false, nil
+			continue
 		}
 		if !folderMatches(matches[0], parent, name, intentID) {
 			return false, errors.New("Drive parent folder conflicts with persisted intent")
@@ -135,6 +138,16 @@ func (m *Managed) validateRcloneTarget(ctx context.Context, d *driveHTTP, p prep
 		return false, err
 	}
 	return len(matches) == 1, nil
+}
+
+// rcloneFolderNeedsCreate identifies a genuinely new parent directory.
+// A missing folder with an existing native reservation is not safe to replace;
+// a missing folder with no reservation can be created by resolveDriveFolder.
+func rcloneFolderNeedsCreate(intentID string, matches []driveObject) (bool, error) {
+	if err := validateRcloneIntent(intentID, "folder", matches); err != nil {
+		return false, err
+	}
+	return len(matches) == 0, nil
 }
 
 // validateRcloneIntent permits a new destination with no native intent, or an

@@ -34,7 +34,7 @@ native 会在向 Drive 创建对象之前持久化预分配的文件/目录 ID�
 
 1. 如果目标文件尚未在 Drive 中出现，但数据库已有 native 预留 ID，rclone 会拒绝上传，避免创建第二个 ID。将引擎切回 native 后重试即可按原 ID 和会话恢复。
 2. 如果目标文件已经存在，rclone 会先检查 Drive 对象 ID 是否与 native 意图一致，再使用 immutable/checksum 规则验证内容；不会覆盖不一致的已有文件。
-3. 对没有 native 意图的新路径，rclone 可以按原来的方式创建目录并上传。切回 native 后，native 会按路径发现并校验这些已有文件。
+3. 对没有 native 意图的新路径，程序先通过原生 Drive API 创建父目录并持久化目录 ID，再由 rclone 传输文件；目录创建与 native 上传共用命名空间锁。已有 native 文件意图不会阻止创建无关的新目录。切回 native 后，native 会按路径发现并校验这些已有文件。
 
 引擎是进程启动时配置。重建 app 会停止当前进程；未完成的 River 任务会按现有队列恢复机制重试，并使用新进程配置的引擎。若 rclone 无法安全接管某个 native 预留对象，任务会失败并给出切回 native 的提示，不会自动丢弃预留 ID。
 
