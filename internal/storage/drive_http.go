@@ -24,7 +24,7 @@ import (
 
 const driveAPI = "https://www.googleapis.com/drive/v3/"
 const driveUploadAPI = "https://www.googleapis.com/upload/drive/v3/files"
-const driveChunkSize int64 = 8 << 20
+const driveChunkSize int64 = 16 << 20
 const driveFolderMIME = "application/vnd.google-apps.folder"
 const driveFields = "id,name,mimeType,size,md5Checksum,sha256Checksum,parents,trashed"
 
@@ -170,6 +170,44 @@ type driveSessionStore interface{
  load(context.Context)(string,error)
  save(context.Context,string)error
 }
+
+// uploadProgressReader reports source bytes as net/http consumes them instead
+// of waiting for the next 308 response. The count is provisional until Drive
+// acknowledges the chunk; callers roll it back to the acknowledged offset.
+type uploadProgressReader struct {
+ ctx context.Context
+ source io.Reader
+ offset int64
+ end int64
+ lastReport time.Time
+}
+
+func newUploadProgressReader(ctx context.Context, source io.Reader, offset, end int64) *uploadProgressReader {
+ return &uploadProgressReader{
+  ctx: ctx,
+  source: source,
+  offset: offset,
+  end: end,
+  lastReport: time.Now(),
+ }
+}
+
+func (r *uploadProgressReader) Read(p []byte) (int, error) {
+ n, err := r.source.Read(p)
+ if n > 0 {
+  monitor.SetPhase(r.ctx, monitor.Uploading)
+  r.offset += int64(n)
+  now := time.Now()
+  if now.Sub(r.lastReport) >= 250*time.Millisecond || r.offset >= r.end {
+   monitor.ReportSent(r.ctx, r.offset)
+   r.lastReport = now
+  }
+  if r.offset >= r.end {
+   monitor.SetPhase(r.ctx, monitor.AwaitingAcknowledgement)
+  }
+ }
+ return n, err
+}
 func(d *driveHTTP)upload(ctx context.Context,id,parent,name string,p preparedUpload)(driveObject,error){
  return d.uploadResumable(ctx,id,parent,name,p,nil)
 }
@@ -223,12 +261,14 @@ func(d *driveHTTP)uploadResumable(ctx context.Context,id,parent,name string,p pr
   if store!=nil{if err=store.save(ctx,session);err!=nil{return f,err}}
  }
  monitor.Report(ctx,offset)
- monitor.SetPhase(ctx,monitor.Uploading)
+ monitor.SetPhase(ctx,monitor.WaitingStorage)
  for ;offset<p.bytes;{
   end:=min(offset+driveChunkSize,p.bytes)
   n:=end-offset
   h:=http.Header{"Content-Type":{contentType},"Content-Range":{fmt.Sprintf("bytes %d-%d/%d",offset,end-1,p.bytes)}}
-  res,err:=d.request(ctx,"PUT",session,true,h,io.NewSectionReader(src,offset,n),n,200,201,308)
+  monitor.SetPhase(ctx,monitor.WaitingStorage)
+  body:=newUploadProgressReader(ctx,io.NewSectionReader(src,offset,n),offset,end)
+  res,err:=d.request(ctx,"PUT",session,true,h,body,n,200,201,308)
   if err!=nil{return f,err}
   if res.StatusCode==308{
    received,e:=parseDriveRange(res.Header.Get("Range"),offset,end);res.Body.Close()

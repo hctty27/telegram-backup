@@ -31,6 +31,38 @@ jobs:
         if: always()
         working-directory: web
         run: npm audit --audit-level=high
+  go-tests:
+    # Keep PR and main-push verification complete without duplicating the
+    # release workflow's own full Go/race test run.
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Install actual rclone CLI for integration tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull rclone/rclone:1.76.0
+          cid=$(docker create rclone/rclone:1.76.0)
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          docker cp "$cid:/usr/local/bin/rclone" /tmp/tgb-rclone
+          sudo install -m 0755 /tmp/tgb-rclone /usr/local/bin/rclone
+          rclone version | grep -Fx 'rclone v1.76.0'
+      - name: Go unit tests
+        env:
+          TGB_REQUIRE_RCLONE_TEST: 'true'
+        run: go test ./... -count=1
+      - name: Go race tests
+        env:
+          TGB_REQUIRE_RCLONE_TEST: 'true'
+        run: go test -race ./... -count=1
   browser:
     # Pin the OS supported by the locked Playwright version.
     runs-on: ubuntu-24.04
