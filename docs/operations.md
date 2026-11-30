@@ -90,7 +90,7 @@
 
 ## 传输并发部署配置
 
-TGB_DOWNLOAD_WORKERS 与 TGB_UPLOAD_WORKERS 默认均为 2，合法范围 1–16。通过 .env 或 Compose 环境变量配置，重建应用容器后由 River 客户端读取；系统设置返回实际生效值。TGB_CACHE_GIB 与 TGB_MIN_FREE_GIB 同样在启动时读取。修改这些参数不清空数据库及断点；重启过程遵循现有 Worker 退出及恢复机制。在线调度窗口仍独立于 Worker 并发，窗口过小时可能无法充分利用下载并发。增大并发不绕过磁盘预留；低内存服务器不宜盲目提高并发。暂不实现 Worker 或磁盘配额的运行时热替换。
+TGB_DOWNLOAD_WORKERS 与 TGB_UPLOAD_WORKERS 默认均为 2，合法范围 1–16。通过项目目录的 `.env` 配置即可，主 `docker-compose.yml` 已显式映射两个变量，无需 override。只拉取新镜像不会更新宿主机上的 Compose 文件；旧部署须同步主 Compose 文件并保留 `.env` 和 `data/`。执行 `docker compose config | grep -E 'TGB_(DOWNLOAD|UPLOAD)_WORKERS:'` 检查映射，再执行 `docker compose up -d --no-deps app` 重建应用（仅 restart 不更新环境变量），用 `docker compose exec app printenv TGB_DOWNLOAD_WORKERS TGB_UPLOAD_WORKERS` 确认；启动后由 River 客户端读取，系统设置返回实际生效值。TGB_CACHE_GIB 与 TGB_MIN_FREE_GIB 同样在启动时读取。修改这些参数不清空数据库及断点；重启过程遵循现有 Worker 退出及恢复机制。在线调度窗口仍独立于 Worker 并发，窗口过小时可能无法充分利用下载并发。增大并发不绕过磁盘预留；低内存服务器不宜盲目提高并发。暂不实现 Worker 或磁盘配额的运行时热替换。
 
 ## 显式备份状态迁移
 
