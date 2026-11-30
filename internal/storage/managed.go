@@ -57,6 +57,7 @@ type Managed struct{
  Pool *pgxpool.Pool
  Box *security.Box
  TempRoot string
+ Engine UploadEngine
  mu sync.Mutex
  gates map[string]chan struct{}
  drivePaths drivePathGate
@@ -165,9 +166,15 @@ func(m *Managed)TestRemote(ctx context.Context,name string)error{
  return m.withRemote(ctx,name,func(r *Rclone)error{return r.TestRemote(ctx,name)})
 }
 func(m *Managed)UploadVerified(ctx context.Context,source,name,key string)(Verified,error){
- // The managed Drive backend has a single production upload path. The
- // configured River upload workers determine file-level concurrency.
- // Do not fall back to rclone: it cannot honor persisted object intents.
  p,err:=prepareUpload(ctx,source,name,key);if err!=nil{return Verified{},err}
- return m.uploadDriveParallel(ctx,p)
+ engine:=m.Engine
+ if engine==""{engine=UploadEngineNative}
+ switch engine{
+ case UploadEngineNative:
+  return m.uploadDriveParallel(ctx,p)
+ case UploadEngineRclone:
+  return m.uploadDriveRclone(ctx,p)
+ default:
+  return Verified{},errors.New("unsupported managed upload engine")
+ }
 }

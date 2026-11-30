@@ -42,6 +42,7 @@ services:
       # Explicitly forward .env settings; .env alone does not set container variables.
       TGB_DOWNLOAD_WORKERS: ${TGB_DOWNLOAD_WORKERS:-2}
       TGB_UPLOAD_WORKERS: ${TGB_UPLOAD_WORKERS:-2}
+      TGB_UPLOAD_ENGINE: ${TGB_UPLOAD_ENGINE:-native}
       TGB_CACHE_GIB: ${TGB_CACHE_GIB:-10}
       TGB_MIN_FREE_GIB: ${TGB_MIN_FREE_GIB:-5}
       TGB_GOOGLE_REDIRECT_URI: ${TGB_GOOGLE_REDIRECT_URI:-}

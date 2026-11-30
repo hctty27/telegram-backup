@@ -99,7 +99,10 @@ func run()error{
    q,err:=disk.New(quotaBytes,reserveBytes,func()(disk.Usage,error){return disk.MeasureDirectory(stage)});if err!=nil{return err}
    service:=telegram.New(pool,box)
    login:=telegram.NewLoginManager(ctx,service)
-   cloud:=&storage.Managed{Pool:pool,Box:box}
+   uploadEngine,err:=storage.ParseUploadEngine(os.Getenv("TGB_UPLOAD_ENGINE"))
+   if err!=nil{return err}
+   cloud:=&storage.Managed{Pool:pool,Box:box,Engine:uploadEngine}
+   slog.Info("Google Drive upload engine configured","engine",uploadEngine)
    engine:=&backup.Engine{Pool:pool,Telegram:service,Cloud:cloud,Quota:q,Progress:monitor.New(),Root:stage,MaxFile:quotaBytes}
    limits,err:=workerLimits();if err!=nil{return err}
    jobs,err:=queue.NewWithLimits(pool,engine.Handlers(),limits);if err!=nil{return err};engine.Jobs=jobs

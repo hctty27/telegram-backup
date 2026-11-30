@@ -33,7 +33,7 @@ docker compose ps
 3. 刷新群组，选择目标云存储，启用策略。首次扫描历史，之后实时监听及增量补偿。
 4. 先用专门测试群验证文件内容、重启恢复和上传校验后本地清理，再扩大备份范围。
 
-Google Drive 上传使用原生 Drive API，`TGB_UPLOAD_WORKERS` 控制文件级并发，无额外功能开关。沿用已有加密 OAuth 配置、归档路径和已完成记录。升级须先执行随镜像提供的数据库迁移（新增持久化文件/目录 ID）。上传成功并通过完整性校验后才清理本地文件。发生不确定的创建结果时，重试复用已记录的对象 ID；禁止降级到不识别这些 ID 的旧上传实现，除非已人工核对所有对象意图。上传会话 URL 加密持久化并绑定源文件大小和 SHA-256，重启后向 Drive 查询已确认的字节范围；会话过期时复用原对象 ID 重新上传。
+Google Drive 默认使用原生 Drive API 上传，`TGB_UPLOAD_ENGINE` 可选 `native`（默认）或 `rclone`。native 使用加密持久化的可恢复上传会话、Drive 确认偏移和持久化文件/目录 ID；rclone 恢复旧版 `copyto` 上传，并通过同一云盘锁串行执行。`TGB_UPLOAD_WORKERS` 独立控制 River 文件级 Worker 并发：native 可并行处理不同文件，rclone 对同一云盘实际仍为单文件传输。两种方式都保留上传后完整性校验，校验成功后才清理本地文件。rclone 启动上传前会核对已有 native 对象意图：若目标已预留 native 文件 ID 但 Drive 尚未出现该对象，rclone 会拒绝接管，必须切回 native 让它按原 ID/断点恢复；若目标对象已存在，则要求 Drive 对象 ID 与持久化 ID 一致，并由 rclone 再次校验内容。rclone 模式下缺失的父目录由原生 Drive API 创建并持久化目录 ID，不会因为云盘中存在其他已完成的 native 文件意图而阻止新目录创建。切换引擎需重建 app 容器，不会删除数据库、云端文件或断点。
 
 新发现的媒体按消息归档：`TelegramBackup/账号名称_ID/会话名称_类型-ID/YYYY-MM-DD/HHMMSS_album_GroupedID/消息ID-媒体ID-文件名`；独立消息使用 `HHMMSS_msg_MessageID`。采用 UTC+8，账号、会话名称及媒体组目录首次确定后保持不变；同组跨天或乱序补录仍使用首次归档目录。历史和实时消息共用规则。已有副本路径不迁移、不重传，旧媒体组若部分已备份则可能分布于旧、新目录。当前只归档媒体，不生成正文或元数据文件。新发现的普通图片优先选择未裁剪的最大像素面积版本（同分辨率优先较大文件，渐进式图片使用完整字节数）；原图文件、视频及其他附件下载完整文档。旧图片归档及已发现任务保持原版本，不自动重传或覆盖；Telegram 已压缩的图片不能恢复为发送端原图。
 
@@ -46,14 +46,15 @@ Google Drive 上传使用原生 Drive API，`TGB_UPLOAD_WORKERS` 控制文件级
 ```dotenv
 TGB_DOWNLOAD_WORKERS=5
 TGB_UPLOAD_WORKERS=2
+TGB_UPLOAD_ENGINE=native
 ```
 
 两个参数均默认为 2，范围为 1–16。主 `docker-compose.yml` 显式将它们传入 app 容器。上传并发控制的是不同文件之间的并行度，不会直接提高单个文件的链路速度；如果服务器 CPU、内存仍有余量且 Drive 没有返回限流，可将 `TGB_UPLOAD_WORKERS` 从 2 逐步试到 3 或 4，观察总吞吐和失败率，不建议直接调到上限。已有部署如果只拉取过镜像而未更新 Compose 文件，请先同步仓库的主 Compose 文件（Git 部署执行 `git pull --ff-only origin main`；手工部署则更新主 Compose 文件并保留原 `.env`、`data/` 和本地网络/端口 override）。
 
 ```sh
-docker compose config | grep -E 'TGB_(DOWNLOAD|UPLOAD)_WORKERS:'
+docker compose config | grep -E 'TGB_(DOWNLOAD|UPLOAD)_(WORKERS|ENGINE):'
 docker compose up -d --no-deps app
-docker compose exec app printenv TGB_DOWNLOAD_WORKERS TGB_UPLOAD_WORKERS
+docker compose exec app printenv TGB_DOWNLOAD_WORKERS TGB_UPLOAD_WORKERS TGB_UPLOAD_ENGINE
 ```
 
 确认容器输出与配置一致，再刷新系统设置页面。仅 `docker compose restart app` 不会刷新容器环境变量。重建 app 会短暂中断传输，但不删除数据库或断点。若 override 已有并发映射，可删除其中重复的映射，保留其他自定义配置。不要覆盖已有 `.env` 或公开完整的 `docker compose config` 输出（其中可能含密钥）。
@@ -101,6 +102,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --no-buil
 
 - [架构](docs/architecture.md)
 - [安装、限制和验证状态](docs/operations.md)
+- [Google Drive 上传引擎选择](docs/upload-engines.md)
 - [Telegram 独立联调工具](docs/telegram-probe.md)
 
 Go 1.27.4 / Node 22；正式发布时 Release 的 verify 执行前端构建、Go build/vet/race、数据库迁移、模拟备份集成、Docker 和全新 Compose 启动检查。日常 PR 和 main 推送仍执行安全及浏览器测试，完整编译、竞态与容器集成测试请在本地执行或在发布时验证。依赖锁文件已入库；完整自动化测试、安全扫描和容器部署检查由 CI 执行。前端 CI 使用 Chromium/WebKit 设备模拟检查 320px 小屏、iPhone、Android、iPad 与桌面布局、表单、导航、主题及横向溢出；通过后才允许发布镜像。浏览器测试使用模拟接口，不代替真实设备或真实服务验收，实际服务验收需使用授权测试账号。
