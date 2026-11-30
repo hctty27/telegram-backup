@@ -39,6 +39,25 @@ Google Drive 上传使用原生 Drive API，`TGB_UPLOAD_WORKERS` 控制文件级
 
 默认下载缓存 10 GiB，最小剩余磁盘空间 5 GiB；在 .env 中设置 TGB_CACHE_GIB / TGB_MIN_FREE_GIB 后重建应用容器生效。实际磁盘可能被其他服务消耗。当前同账号 RPC 串行，同云存储操作串行；不是无限并发系统。超出缓存额度或大小未知的媒体会标记受限。
 
+## 传输并发配置
+
+在项目目录的 `.env` 中添加或修改（无需 `docker-compose.override.yml`）：
+
+```dotenv
+TGB_DOWNLOAD_WORKERS=5
+TGB_UPLOAD_WORKERS=2
+```
+
+两个参数均默认为 2，范围为 1–16。主 `docker-compose.yml` 显式将它们传入 app 容器。已有部署如果只拉取过镜像而未更新 Compose 文件，请先同步仓库的主 Compose 文件（Git 部署执行 `git pull --ff-only origin main`；手工部署则更新主 Compose 文件并保留原 `.env`、`data/` 和本地网络/端口 override）。
+
+```sh
+docker compose config | grep -E 'TGB_(DOWNLOAD|UPLOAD)_WORKERS:'
+docker compose up -d --no-deps app
+docker compose exec app printenv TGB_DOWNLOAD_WORKERS TGB_UPLOAD_WORKERS
+```
+
+确认容器输出与配置一致，再刷新系统设置页面。仅 `docker compose restart app` 不会刷新容器环境变量。重建 app 会短暂中断传输，但不删除数据库或断点。若 override 已有并发映射，可删除其中重复的映射，保留其他自定义配置。不要覆盖已有 `.env` 或公开完整的 `docker compose config` 输出（其中可能含密钥）。
+
 ## 更新与源码构建
 
 默认使用 `ghcr.io/hctty27/telegram-backup:latest`，无需在服务器编译。先确认 [Actions](https://github.com/hctty27/telegram-backup/actions) 发布任务通过。首次创建的 GHCR 包可能是私有的，仓库管理员需要在 Package settings 将其设为 Public 才能匿名拉取；私有部署可使用具备 read:packages 的凭据执行 docker login ghcr.io。不要提交令牌。
