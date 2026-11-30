@@ -14,6 +14,8 @@ import (
  "sync"
  "testing"
  "time"
+
+ "github.com/hctty27/telegram-backup/internal/monitor"
 )
 
 type driveRoundTripper func(*http.Request)(*http.Response,error)
@@ -216,5 +218,49 @@ func TestDriveExpiredSessionReusesObjectIDAndPersistsBeforeData(t *testing.T){
   })
   _,err:=d.uploadResumable(ctx,"file-id","parent","media.bin",p,store)
   if fail{if !errors.Is(err,store.err)||dataCalls!=0{t.Fatalf("unsafe failed checkpoint: %v calls=%d",err,dataCalls)}}else if err!=nil||dataCalls!=1{t.Fatalf("expired session restart failed: %v",err)}
+ }
+}
+
+func TestDriveUploadProgressIsVisibleBeforeChunkAcknowledgement(t *testing.T) {
+ tracker := monitor.New()
+ ctx, end := tracker.Begin(context.Background(), "upload:progress", 1, "upload", 512<<10)
+ defer end()
+ monitor.SetPhase(ctx, monitor.Uploading)
+
+ data := bytes.Repeat([]byte("x"), 512<<10)
+ reader := newUploadProgressReader(ctx, bytes.NewReader(data), 0, int64(len(data)))
+ buf := make([]byte, 128<<10)
+
+ if _, err := reader.Read(buf); err != nil {
+  t.Fatal(err)
+ }
+ time.Sleep(260 * time.Millisecond)
+ if _, err := reader.Read(buf); err != nil {
+  t.Fatal(err)
+ }
+
+ snapshot := tracker.Snapshot()
+ if len(snapshot) != 1 || snapshot[0].Bytes != 0 || snapshot[0].SentBytes != 256<<10 || snapshot[0].Speed <= 0 {
+  t.Fatalf("in-flight bytes were not visible before acknowledgement: %+v", snapshot)
+ }
+
+ if _, err := io.Copy(io.Discard, reader); err != nil {
+  t.Fatal(err)
+ }
+ snapshot = tracker.Snapshot()
+ if snapshot[0].Phase != monitor.AwaitingAcknowledgement || snapshot[0].SentBytes != int64(len(data)) || snapshot[0].Bytes != 0 {
+  t.Fatalf("completed chunk did not wait for Drive acknowledgement: %+v", snapshot[0])
+ }
+
+ monitor.Report(ctx, int64(len(data)))
+ snapshot = tracker.Snapshot()
+ if snapshot[0].Bytes != int64(len(data)) || snapshot[0].SentBytes != int64(len(data)) {
+  t.Fatalf("acknowledged bytes were not committed: %+v", snapshot[0])
+ }
+}
+
+func TestDriveChunkSizeUsesLargeAlignedChunks(t *testing.T) {
+ if driveChunkSize < 8<<20 || driveChunkSize%(256<<10) != 0 {
+  t.Fatalf("Drive chunk size must be at least 8 MiB and aligned to 256 KiB: %d", driveChunkSize)
  }
 }

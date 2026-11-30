@@ -1,5 +1,5 @@
 package monitor
-import("context";"io";"strings";"testing")
+import("context";"io";"strings";"testing";"time")
 func TestProgressLifecycle(t *testing.T){
  m:=New()
  ctx,end:=m.Begin(context.Background(),"download:1",1,"download",3)
@@ -37,4 +37,44 @@ func TestOldPhaseCallbackCannotChangeReplacement(t *testing.T){
  SetPhase(current,Downloading)
  SetPhase(old,WaitingTelegram)
  if s:=m.Snapshot()[0];s.Phase!=Downloading{t.Fatalf("stale callback changed phase: %+v",s)}
+}
+
+func TestUploadProgressSeparatesSentAndAcknowledgedBytes(t *testing.T) {
+	m := New()
+	ctx, end := m.Begin(context.Background(), "upload:1", 1, "upload", 100)
+	defer end()
+
+	SetPhase(ctx, Uploading)
+	time.Sleep(10 * time.Millisecond)
+	ReportSent(ctx, 40)
+	s := m.Snapshot()[0]
+	if s.Bytes != 0 || s.SentBytes != 40 || s.Speed <= 0 {
+		t.Fatalf("in-flight upload progress was not reported: %+v", s)
+	}
+
+	SetPhase(ctx, AwaitingAcknowledgement)
+	s = m.Snapshot()[0]
+	if s.Phase != AwaitingAcknowledgement || s.Speed != 0 || s.SentBytes != 40 {
+		t.Fatalf("acknowledgement wait was not represented: %+v", s)
+	}
+
+	Report(ctx, 40)
+	s = m.Snapshot()[0]
+	if s.Bytes != 40 || s.SentBytes != 40 {
+		t.Fatalf("provider acknowledgement was not committed: %+v", s)
+	}
+}
+
+func TestUploadProgressRollsBackToProviderAcknowledgement(t *testing.T) {
+	m := New()
+	ctx, end := m.Begin(context.Background(), "upload:2", 1, "upload", 100)
+	defer end()
+
+	SetPhase(ctx, Uploading)
+	ReportSent(ctx, 80)
+	Report(ctx, 60)
+	s := m.Snapshot()[0]
+	if s.Bytes != 60 || s.SentBytes != 60 || s.Speed != 0 {
+		t.Fatalf("unacknowledged bytes were not rolled back: %+v", s)
+	}
 }
