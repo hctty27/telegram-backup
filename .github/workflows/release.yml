@@ -188,7 +188,13 @@ jobs:
           sudo install -d -m 0755 data/postgres
           export TGB_IMAGE=telegram-backup:ci
           export TGB_BIND_ADDR=127.0.0.1
+          # Verify non-default worker settings from .env, without any override.
+          unset TGB_DOWNLOAD_WORKERS TGB_UPLOAD_WORKERS
+          printf '%s\n' 'TGB_DOWNLOAD_WORKERS=5' 'TGB_UPLOAD_WORKERS=3' > .env
+          docker compose config --format json | jq -e '.services.app.environment.TGB_DOWNLOAD_WORKERS == "5" and .services.app.environment.TGB_UPLOAD_WORKERS == "3"'
           docker compose up -d --no-build --pull missing --wait --wait-timeout 120
+          test "$(docker compose exec -T app printenv TGB_DOWNLOAD_WORKERS)" = 5
+          test "$(docker compose exec -T app printenv TGB_UPLOAD_WORKERS)" = 3
           test "$(docker inspect -f '{{.Name}}' "$(docker compose ps -q app)")" = /telegram-backup
           test "$(docker inspect -f '{{.Name}}' "$(docker compose ps -q postgres)")" = /telegram-backup-postgres
           test "$(docker inspect -f '{{.Name}}' "$(docker compose ps -aq migrate)")" = /telegram-backup-migrate

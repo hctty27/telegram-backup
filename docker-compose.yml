@@ -39,6 +39,7 @@ services:
       TGB_ADMIN_COOKIE_SECURE: ${TGB_ADMIN_COOKIE_SECURE:-true}
       TGB_ENCRYPTION_KEY: ${TGB_ENCRYPTION_KEY:?set TGB_ENCRYPTION_KEY}
       TGB_ENABLE_WORKERS: ${TGB_ENABLE_WORKERS:-true}
+      # Explicitly forward .env settings; .env alone does not set container variables.
       TGB_DOWNLOAD_WORKERS: ${TGB_DOWNLOAD_WORKERS:-2}
       TGB_UPLOAD_WORKERS: ${TGB_UPLOAD_WORKERS:-2}
       TGB_CACHE_GIB: ${TGB_CACHE_GIB:-10}
