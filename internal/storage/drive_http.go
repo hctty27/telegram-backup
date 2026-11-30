@@ -195,6 +195,7 @@ func newUploadProgressReader(ctx context.Context, source io.Reader, offset, end 
 func (r *uploadProgressReader) Read(p []byte) (int, error) {
  n, err := r.source.Read(p)
  if n > 0 {
+  monitor.SetPhase(r.ctx, monitor.Uploading)
   r.offset += int64(n)
   now := time.Now()
   if now.Sub(r.lastReport) >= 250*time.Millisecond || r.offset >= r.end {
@@ -260,12 +261,12 @@ func(d *driveHTTP)uploadResumable(ctx context.Context,id,parent,name string,p pr
   if store!=nil{if err=store.save(ctx,session);err!=nil{return f,err}}
  }
  monitor.Report(ctx,offset)
- monitor.SetPhase(ctx,monitor.Uploading)
+ monitor.SetPhase(ctx,monitor.WaitingStorage)
  for ;offset<p.bytes;{
   end:=min(offset+driveChunkSize,p.bytes)
   n:=end-offset
   h:=http.Header{"Content-Type":{contentType},"Content-Range":{fmt.Sprintf("bytes %d-%d/%d",offset,end-1,p.bytes)}}
-  monitor.SetPhase(ctx,monitor.Uploading)
+  monitor.SetPhase(ctx,monitor.WaitingStorage)
   body:=newUploadProgressReader(ctx,io.NewSectionReader(src,offset,n),offset,end)
   res,err:=d.request(ctx,"PUT",session,true,h,body,n,200,201,308)
   if err!=nil{return f,err}
