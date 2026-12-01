@@ -301,7 +301,7 @@ func(a *Actions)Routes(r chi.Router){
  // queue cancellation are committed atomically; the cleanup worker waits for
  // any in-flight download to release its staging files.
  r.Post("/tasks/ignore",func(w http.ResponseWriter,r *http.Request){
-  var req struct{IDs []int64;Confirm bool}
+  var req struct{IDs []int64 `json:"ids"`;Confirm bool `json:"confirm"`}
   if decode(w,r,&req)!=nil||!req.Confirm||len(req.IDs)==0||len(req.IDs)>50{fail(w);return}
   seen:=make(map[int64]bool,len(req.IDs))
   for _,id:=range req.IDs{if id<=0||seen[id]{fail(w);return};seen[id]=true}
@@ -342,7 +342,7 @@ func(a *Actions)Routes(r chi.Router){
  // the operator can then use the existing explicit retry action if desired.
  r.Post("/tasks/{id}/unignore",func(w http.ResponseWriter,r *http.Request){
   id,err:=idParam(r);if err!=nil{fail(w);return}
-  var req struct{Confirm bool}
+  var req struct{Confirm bool `json:"confirm"`}
   if decode(w,r,&req)!=nil||!req.Confirm{fail(w);return}
   ctx:=r.Context()
   tx,err:=a.Pool.Begin(ctx);if err!=nil{fail(w);return};defer tx.Rollback(ctx)
@@ -356,7 +356,7 @@ func(a *Actions)Routes(r chi.Router){
   if err!=nil{fail(w);return}
   var cleanupPending bool
   err=tx.QueryRow(ctx,`SELECT EXISTS(SELECT 1 FROM river_job j WHERE j.kind='media_cleanup'
-   AND j.args->>'media_id'=$1::bigint::text AND j.state IN ('available','pending','running','retryable','scheduled')`,id).Scan(&cleanupPending)
+   AND j.args->>'media_id'=$1::bigint::text AND j.state IN ('available','pending','running','retryable','scheduled'))`,id).Scan(&cleanupPending)
   if err!=nil{fail(w);return}
   if cleanupPending||local!=""{http.Error(w,"ignore_cleanup_pending",409);return}
   tag,err:=tx.Exec(ctx,"DELETE FROM backup_exclusions WHERE message_id=$1 AND attachment_key=$2",message,backup.ExclusionKey(key))

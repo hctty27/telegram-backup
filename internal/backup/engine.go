@@ -242,7 +242,7 @@ func(e *Engine)Cleanup(ctx context.Context,a queue.CleanupArgs)error{
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
  var local string
  var excluded bool
- err=tx.QueryRow(ctx,§SELECT coalesce(f.local_path,''),EXISTS(
+ err=tx.QueryRow(ctx,`SELECT coalesce(f.local_path,''),EXISTS(
   SELECT 1 FROM backup_exclusions x WHERE x.message_id=f.message_id
   AND x.attachment_key=CASE WHEN left(f.attachment_key,6)='photo:' THEN regexp_replace(f.attachment_key,'[^:]+$','') ELSE f.attachment_key END)
  FROM media_files f WHERE f.id=$1 AND (
@@ -250,22 +250,22 @@ func(e *Engine)Cleanup(ctx context.Context,a queue.CleanupArgs)error{
    AND x.attachment_key=CASE WHEN left(f.attachment_key,6)='photo:' THEN regexp_replace(f.attachment_key,'[^:]+$','') ELSE f.attachment_key END)
   OR (f.state='cleanup_pending' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=f.id)
    AND NOT EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=f.id AND p.state<>'verified'))
- ) FOR UPDATE OF f§,a.MediaID).Scan(&local,&excluded)
+ ) FOR UPDATE OF f`,a.MediaID).Scan(&local,&excluded)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
  if excluded{
   var active bool
-  err=tx.QueryRow(ctx,§SELECT EXISTS(SELECT 1 FROM river_job j WHERE j.state IN ('available','pending','running','retryable','scheduled')
+  err=tx.QueryRow(ctx,`SELECT EXISTS(SELECT 1 FROM river_job j WHERE j.state IN ('available','pending','running','retryable','scheduled')
    AND ((j.kind='media_download' AND j.args->>'media_id'=$1::bigint::text)
-    OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id'))))§,a.MediaID).Scan(&active)
+    OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id'))))`,a.MediaID).Scan(&active)
   if err!=nil{return err}
   if active{return river.JobSnooze(5*time.Second)}
   if _,err=transfer.CleanupExcluded(e.Root,a.MediaID,local);err!=nil{
    if errors.Is(err,transfer.ErrResumeActive){return river.JobSnooze(5*time.Second)}
    return err
   }
-  if _,err=tx.Exec(ctx,§UPDATE media_files SET local_path=NULL,staged_bytes=0,updated_at=now()
+  if _,err=tx.Exec(ctx,`UPDATE media_files SET local_path=NULL,staged_bytes=0,updated_at=now()
    WHERE id=$1 AND EXISTS(SELECT 1 FROM backup_exclusions x WHERE x.message_id=media_files.message_id
-    AND x.attachment_key=CASE WHEN left(media_files.attachment_key,6)='photo:' THEN regexp_replace(media_files.attachment_key,'[^:]+$','') ELSE media_files.attachment_key END)§,a.MediaID);err!=nil{return err}
+    AND x.attachment_key=CASE WHEN left(media_files.attachment_key,6)='photo:' THEN regexp_replace(media_files.attachment_key,'[^:]+$','') ELSE media_files.attachment_key END)`,a.MediaID);err!=nil{return err}
   return tx.Commit(ctx)
  }
  if err=transfer.CleanupVerified(e.Root,a.MediaID,local);err!=nil{return err}
