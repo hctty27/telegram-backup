@@ -88,28 +88,33 @@ func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional
  WHEN desired_state='running' THEN CASE WHEN history_backup_complete THEN '已完成' ELSE '已启用' END
  WHEN desired_state='paused' THEN CASE WHEN pause_pending THEN '暂停中' ELSE '已暂停' END
  ELSE '旧策略部分启用' END`))
-  taskRecords:=`SELECT f.id::text,f.filename,CASE WHEN f.cancelled_at IS NOT NULL AND EXISTS(SELECT 1 FROM river_job cj WHERE cj.state IN ('available','pending','running','retryable','scheduled') AND ((cj.kind='media_download' AND cj.args->>'media_id'=f.id::text) OR (cj.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas cp WHERE cp.media_id=f.id AND cp.id::text=cj.args->>'replica_id')))) THEN 'cancel_requested' WHEN f.cancelled_at IS NOT NULL THEN 'cancelled'
+  taskRecords:=`SELECT f.id::text,f.filename,CASE WHEN ex.excluded IS TRUE THEN 'excluded' WHEN f.cancelled_at IS NOT NULL AND EXISTS(SELECT 1 FROM river_job cj WHERE cj.state IN ('available','pending','running','retryable','scheduled') AND ((cj.kind='media_download' AND cj.args->>'media_id'=f.id::text) OR (cj.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas cp WHERE cp.media_id=f.id AND cp.id::text=cj.args->>'replica_id')))) THEN 'cancel_requested' WHEN f.cancelled_at IS NOT NULL THEN 'cancelled'
    WHEN f.state NOT IN ('blocked','completed') AND f.download_enqueued AND NOT coalesce(j.state IN ('available','pending','running','retryable','scheduled'),false) THEN 'failed'
    WHEN f.state IN ('blocked','completed') THEN f.state
    WHEN j.state='running' THEN CASE j.kind WHEN 'media_download' THEN 'downloading' WHEN 'media_upload' THEN 'uploading' ELSE 'cleanup_pending' END
    WHEN j.state='retryable' OR (j.state='scheduled' AND j.attempted_at IS NOT NULL) THEN 'retry_wait'
    WHEN j.state IN ('available','pending','scheduled') THEN CASE j.kind WHEN 'media_download' THEN 'waiting_download' WHEN 'media_upload' THEN 'waiting_upload' ELSE 'cleanup_pending' END
    ELSE f.state END AS state,f.expected_bytes,f.updated_at,
-   CASE WHEN f.cancelled_at IS NULL AND f.state NOT IN ('blocked','completed') AND f.download_enqueued AND NOT coalesce(j.state IN ('available','pending','running','retryable','scheduled'),false)
+   CASE WHEN ex.excluded IS TRUE THEN '用户已永久忽略'
+    WHEN f.cancelled_at IS NULL AND f.state NOT IN ('blocked','completed') AND f.download_enqueued AND NOT coalesce(j.state IN ('available','pending','running','retryable','scheduled'),false)
     THEN coalesce(nullif(f.last_error,''),CASE WHEN j.state='discarded' THEN '旧版本未记录具体失败原因' ELSE 'task inactive; retry required' END)
     WHEN j.state='retryable' OR (j.state='scheduled' AND j.attempted_at IS NOT NULL) THEN coalesce(nullif(f.last_error,''), '等待队列重试或延迟执行；未记录具体原因')
     ELSE f.last_error END AS last_error,c.title AS chat_title,
    m.telegram_message_id::text AS telegram_message_id,m.sent_at,m.grouped_id::text AS grouped_id,m.message_text,c.id::text AS chat_id,c.account_id::text AS account_id,
    (SELECT display_name FROM telegram_accounts WHERE id=c.account_id) AS account_name,
    CASE WHEN c.peer_kind='channel' AND c.peer_id>0 THEN 'https://t.me/c/'||c.peer_id::text||'/'||m.telegram_message_id::text||CASE WHEN coalesce(m.grouped_id,0)<>0 THEN '?single' ELSE '' END END AS message_link,
-   (f.state NOT IN ('blocked','completed') AND (f.cancelled_at IS NOT NULL OR f.download_enqueued) AND NOT coalesce(j.state IN ('available','pending','running','retryable','scheduled'),false)) AS can_retry,
-   (f.cancelled_at IS NOT NULL AND f.local_path IS NULL AND f.state IN ('discovered','downloading','retry_wait')) AS can_discard_partial,
+   (ex.excluded IS NULL AND f.state NOT IN ('blocked','completed') AND (f.cancelled_at IS NOT NULL OR f.download_enqueued) AND NOT coalesce(j.state IN ('available','pending','running','retryable','scheduled'),false)) AS can_retry,
+   (ex.excluded IS NULL AND f.cancelled_at IS NOT NULL AND f.local_path IS NULL AND f.state IN ('discovered','downloading','retry_wait')) AS can_discard_partial,
+   (ex.excluded IS NULL AND f.state IN ('failed','blocked','discovered','downloading','retry_wait') AND f.local_path IS NULL
+    AND NOT EXISTS(SELECT 1 FROM media_replicas ip WHERE ip.media_id=f.id AND ip.state<>'pending')) AS can_ignore,
    j.state::text AS queue_state,j.attempt,j.max_attempts,j.kind AS task_stage,j.attempted_at AS last_attempt_at,
    CASE WHEN j.state IN ('retryable','scheduled') THEN j.scheduled_at END AS next_retry_at FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id
    LEFT JOIN LATERAL(SELECT rj.state,rj.attempt,rj.max_attempts,rj.kind,rj.attempted_at,rj.scheduled_at FROM river_job rj
    WHERE (rj.kind IN ('media_download','media_cleanup') AND rj.args->>'media_id'=f.id::text)
    OR (rj.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=f.id AND p.id::text=rj.args->>'replica_id'))
-   ORDER BY (rj.state IN ('available','pending','running','retryable','scheduled')) DESC,(rj.state='running') DESC,rj.id DESC LIMIT 1) j ON true`
+   ORDER BY (rj.state IN ('available','pending','running','retryable','scheduled')) DESC,(rj.state='running') DESC,rj.id DESC LIMIT 1) j ON true
+   LEFT JOIN LATERAL(SELECT true AS excluded FROM backup_exclusions x WHERE x.message_id=m.id
+    AND x.attachment_key=CASE WHEN left(f.attachment_key,6)='photo:' THEN regexp_replace(f.attachment_key,'[^:]+$','') ELSE f.attachment_key END LIMIT 1) ex ON true`
   r.Get("/tasks",recordPageQuery(pool,taskRecords+` WHERE f.state<>'completed'`,"concat_ws(' ',filename,chat_title,telegram_message_id,account_name,message_text,grouped_id)","state"))
   r.Get("/tasks/{id}/source",taskSourceQuery(pool,taskRecords))
   r.Get("/archive",mediaPageQuery(pool,`SELECT f.id::text,f.filename,f.state,f.expected_bytes,f.updated_at,c.title AS chat_title FROM media_files f JOIN messages m ON m.id=f.message_id JOIN telegram_chats c ON c.id=m.chat_id WHERE f.state='completed'`))

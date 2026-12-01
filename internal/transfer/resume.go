@@ -21,6 +21,8 @@ import (
 const ResumeAlignment int64=4096
 const checkpointInterval int64=4<<20
 
+var ErrResumeActive=errors.New("download still owns partial")
+
 // Protect inactive checkpoint eviction against concurrent download admission.
 // The application owns a single private staging directory per process.
 var resumeMu sync.Mutex
@@ -210,6 +212,47 @@ func DiscardInactiveResume(root string,id int64)(int64,error){
  }
  // Delete metadata first so an interrupted cleanup cannot authorize old bytes.
  for _,p:=range []string{meta,part}{
+  if err=os.Remove(p);err!=nil&&!errors.Is(err,os.ErrNotExist){return 0,err}
+ }
+ if err=syncDirectory(root);err!=nil{return 0,err}
+ return removed,nil
+}
+
+ 
+// CleanupExcluded removes only the exact staging files generated for one
+// excluded media ID. The caller must first cancel and drain its queue jobs.
+func CleanupExcluded(root string,id int64,storedPath string)(int64,error){
+ if id<=0{return 0,errors.New("invalid media id")}
+ root,err:=filepath.Abs(root);if err!=nil{return 0,err}
+ st,err:=os.Lstat(root)
+ if err!=nil||!st.IsDir()||st.Mode().Perm()&0077!=0{return 0,errors.New("private staging directory required")}
+ stem:=strconv.FormatInt(id,10)
+ dest:=filepath.Join(root,stem+".media")
+ if storedPath!=""{
+  actual,e:=filepath.Abs(storedPath);if e!=nil{return 0,e}
+  if actual!=dest{return 0,errors.New("staging path mismatch")}
+ }
+ part:=filepath.Join(root,stem+".resume.part")
+ meta:=filepath.Join(root,stem+".resume.json")
+ resumeMu.Lock()
+ defer resumeMu.Unlock()
+ if activeResumes[part]{return 0,ErrResumeActive}
+ paths:=[]string{meta,part,dest}
+ infos:=make(map[string]os.FileInfo,len(paths))
+ var removed int64
+ for _,p:=range paths{
+  info,e:=regularPrivate(p)
+  if errors.Is(e,os.ErrNotExist){continue}
+  if e!=nil{return 0,e}
+  infos[p]=info
+  if p==part||p==dest{removed+=info.Size()}
+ }
+ if p,ok:=infos[part];ok{
+  if d,ok:=infos[dest];ok&&os.SameFile(p,d){removed-=p.Size()}
+ }
+ // Remove checkpoint metadata before data so an interrupted cleanup cannot
+ // authorize a stale partial on a later retry.
+ for _,p:=range paths{
   if err=os.Remove(p);err!=nil&&!errors.Is(err,os.ErrNotExist){return 0,err}
  }
  if err=syncDirectory(root);err!=nil{return 0,err}

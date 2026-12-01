@@ -297,6 +297,74 @@ func(a *Actions)Routes(r chi.Router){
   running,err:=a.cancelMediaJobs(ctx,tx,id);if err!=nil{fail(w);return}
   if tx.Commit(ctx)!=nil{fail(w);return};reply(w,map[string]bool{"ok":true,"cancellation_pending":running})
  })
+ // Permanently exclude only undispatched/unuploaded media. The exclusion and
+ // queue cancellation are committed atomically; the cleanup worker waits for
+ // any in-flight download to release its staging files.
+ r.Post("/tasks/ignore",func(w http.ResponseWriter,r *http.Request){
+  var req struct{IDs []int64;Confirm bool}
+  if decode(w,r,&req)!=nil||!req.Confirm||len(req.IDs)==0||len(req.IDs)>50{fail(w);return}
+  seen:=make(map[int64]bool,len(req.IDs))
+  for _,id:=range req.IDs{if id<=0||seen[id]{fail(w);return};seen[id]=true}
+  if a.Engine==nil||a.Engine.Jobs==nil{http.Error(w,"worker unavailable",503);return}
+  ctx:=r.Context()
+  tx,err:=a.Pool.Begin(ctx);if err!=nil{fail(w);return};defer tx.Rollback(ctx)
+  rows,err:=tx.Query(ctx,`SELECT f.id,f.message_id,f.attachment_key,f.state,f.local_path IS NOT NULL,
+   EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=f.id AND p.state<>'pending'),
+   EXISTS(SELECT 1 FROM backup_exclusions x WHERE x.message_id=f.message_id
+    AND x.attachment_key=CASE WHEN left(f.attachment_key,6)='photo:' THEN regexp_replace(f.attachment_key,'[^:]+$','') ELSE f.attachment_key END)
+   FROM media_files f WHERE f.id=ANY($1::bigint[]) ORDER BY f.id FOR UPDATE OF f`,req.IDs)
+  if err!=nil{fail(w);return}
+  type candidate struct{id,message int64;key,state string;hasLocal,remoteTouched,excluded bool}
+  var tasks []candidate
+  for rows.Next(){
+   var item candidate
+   if err=rows.Scan(&item.id,&item.message,&item.key,&item.state,&item.hasLocal,&item.remoteTouched,&item.excluded);err!=nil{rows.Close();fail(w);return}
+   tasks=append(tasks,item)
+  }
+  err=rows.Err();rows.Close();if err!=nil{fail(w);return}
+  if len(tasks)!=len(req.IDs){http.Error(w,"ignore_task_not_found",404);return}
+  for _,item:=range tasks{
+   if item.excluded{http.Error(w,"task_already_excluded",409);return}
+   if item.hasLocal||item.remoteTouched||(item.state!="failed"&&item.state!="blocked"&&item.state!="discovered"&&item.state!="downloading"&&item.state!="retry_wait"){
+    http.Error(w,"ignore_task_not_eligible",409);return
+   }
+  }
+  for _,item:=range tasks{
+   if _,err=tx.Exec(ctx,`INSERT INTO backup_exclusions(message_id,attachment_key,reason)
+    VALUES($1,$2,'user') ON CONFLICT(message_id,attachment_key) DO NOTHING`,item.message,backup.ExclusionKey(item.key));err!=nil{fail(w);return}
+   if _,err=a.cancelMediaJobs(ctx,tx,item.id);err!=nil{fail(w);return}
+   if err=queue.EnqueueTx(ctx,a.Engine.Jobs,tx,queue.CleanupArgs{MediaID:item.id});err!=nil{fail(w);return}
+  }
+  if tx.Commit(ctx)!=nil{fail(w);return}
+  reply(w,map[string]any{"ok":true,"ignored_count":len(tasks),"cleanup_pending":true})
+ })
+ // Undoing an exclusion never auto-enqueues work. Cleanup must settle first;
+ // the operator can then use the existing explicit retry action if desired.
+ r.Post("/tasks/{id}/unignore",func(w http.ResponseWriter,r *http.Request){
+  id,err:=idParam(r);if err!=nil{fail(w);return}
+  var req struct{Confirm bool}
+  if decode(w,r,&req)!=nil||!req.Confirm{fail(w);return}
+  ctx:=r.Context()
+  tx,err:=a.Pool.Begin(ctx);if err!=nil{fail(w);return};defer tx.Rollback(ctx)
+  var message int64
+  var key,local string
+  err=tx.QueryRow(ctx,`SELECT f.message_id,f.attachment_key,coalesce(f.local_path,'')
+   FROM media_files f JOIN backup_exclusions x ON x.message_id=f.message_id
+    AND x.attachment_key=CASE WHEN left(f.attachment_key,6)='photo:' THEN regexp_replace(f.attachment_key,'[^:]+$','') ELSE f.attachment_key END
+   WHERE f.id=$1 FOR UPDATE OF f`,id).Scan(&message,&key,&local)
+  if errors.Is(err,pgx.ErrNoRows){http.NotFound(w,r);return}
+  if err!=nil{fail(w);return}
+  var cleanupPending bool
+  err=tx.QueryRow(ctx,`SELECT EXISTS(SELECT 1 FROM river_job j WHERE j.kind='media_cleanup'
+   AND j.args->>'media_id'=$1::bigint::text AND j.state IN ('available','pending','running','retryable','scheduled')`,id).Scan(&cleanupPending)
+  if err!=nil{fail(w);return}
+  if cleanupPending||local!=""{http.Error(w,"ignore_cleanup_pending",409);return}
+  tag,err:=tx.Exec(ctx,"DELETE FROM backup_exclusions WHERE message_id=$1 AND attachment_key=$2",message,backup.ExclusionKey(key))
+  if err!=nil{fail(w);return}
+  if tag.RowsAffected()!=1{http.NotFound(w,r);return}
+  if tx.Commit(ctx)!=nil{fail(w);return}
+  reply(w,map[string]bool{"ok":true})
+ })
  // Explicitly discard only a cancelled, settled download's unpublished prefix.
  r.Post("/tasks/{id}/discard-partial",func(w http.ResponseWriter,r *http.Request){
   id,err:=idParam(r);if err!=nil{fail(w);return}
@@ -329,8 +397,12 @@ func(a *Actions)Routes(r chi.Router){
   var stopped bool
   if err=tx.QueryRow(r.Context(),"SELECT stopped_at IS NOT NULL FROM backup_policies WHERE chat_id=$1",chatID).Scan(&stopped);err!=nil{fail(w);return}
   if stopped{http.Error(w,"retry_group_stopped",409);return}
-  var state string;var cancelled,enqueued bool
-  if err=tx.QueryRow(r.Context(),"SELECT state,cancelled_at IS NOT NULL,download_enqueued FROM media_files WHERE id=$1 FOR UPDATE",id).Scan(&state,&cancelled,&enqueued);err!=nil||state=="completed"||state=="blocked"{fail(w);return}
+  var state string;var cancelled,enqueued,excluded bool
+  if err=tx.QueryRow(r.Context(),`SELECT f.state,f.cancelled_at IS NOT NULL,f.download_enqueued,
+   EXISTS(SELECT 1 FROM backup_exclusions x WHERE x.message_id=f.message_id
+    AND x.attachment_key=CASE WHEN left(f.attachment_key,6)='photo:' THEN regexp_replace(f.attachment_key,'[^:]+$','') ELSE f.attachment_key END)
+   FROM media_files f WHERE f.id=$1 FOR UPDATE`,id).Scan(&state,&cancelled,&enqueued,&excluded);err!=nil||state=="completed"||state=="blocked"{fail(w);return}
+  if excluded{http.Error(w,"task_excluded",409);return}
   // A manual retry must respect the same provider and policy gates as a
   // scheduled retry. Worker-side gates remain authoritative if state changes.
   var blockedReason string

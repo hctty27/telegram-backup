@@ -137,3 +137,43 @@ func TestAdmissionSettingsDatabase(t *testing.T){
  got,err:=backup.LoadAdmissionSettings(ctx,pool)
  if err!=nil||got.DownloadWindow!=12||got.ChatDownloadWindow!=6||got.HistoryPriorityAgeSeconds!=120{t.Fatalf("settings: %+v %v",got,err)}
 }
+
+ 
+func TestIgnoreFailedDownloadDatabase(t *testing.T){
+ url:=os.Getenv("TGB_INTEGRATION_DATABASE_URL")
+ if url==""{t.Skip("disposable integration database not configured")}
+ ctx,cancel:=context.WithTimeout(context.Background(),time.Minute);defer cancel()
+ pool,err:=pgxpool.New(ctx,url);if err!=nil{t.Fatal(err)};defer pool.Close()
+ root:=t.TempDir();if err=os.Chmod(root,0700);err!=nil{t.Fatal(err)}
+ engine:=&backup.Engine{Pool:pool,Root:root}
+ engine.Jobs,err=queue.New(pool,engine.Handlers());if err!=nil{t.Fatal(err)}
+ var account,chat,remote,message,media int64
+ if err=pool.QueryRow(ctx,"INSERT INTO telegram_accounts(api_id,api_hash_ciphertext,enabled) VALUES(123,decode('','hex'),true) RETURNING id").Scan(&account);err!=nil{t.Fatal(err)}
+ if err=pool.QueryRow(ctx,"INSERT INTO telegram_chats(account_id,peer_kind,peer_id,title,enabled) VALUES($1,'chat',9902,'ignore-test',true) RETURNING id",account).Scan(&chat);err!=nil{t.Fatal(err)}
+ remoteName:="ignore-test-"+time.Now().Format("20060102150405.000000000")
+ if err=pool.QueryRow(ctx,"INSERT INTO storage_remotes(name,kind,config_ciphertext,enabled) VALUES($1,'test',decode('','hex'),true) RETURNING id",remoteName).Scan(&remote);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"INSERT INTO backup_policies(chat_id,remote_id,enabled,desired_state) VALUES($1,$2,true,'running')",chat,remote);err!=nil{t.Fatal(err)}
+ if err=pool.QueryRow(ctx,"INSERT INTO messages(chat_id,telegram_message_id,sent_at) VALUES($1,1,now()) RETURNING id",chat).Scan(&message);err!=nil{t.Fatal(err)}
+ if err=pool.QueryRow(ctx,"INSERT INTO media_files(message_id,attachment_key,filename,expected_bytes,state,download_enqueued) VALUES($1,'document:991','ignored.bin',3,'retry_wait',true) RETURNING id",message).Scan(&media);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"INSERT INTO media_replicas(media_id,remote_id,remote_path) VALUES($1,$2,'ignored.bin')",media,remote);err!=nil{t.Fatal(err)}
+ stem:=strconv.FormatInt(media,10)
+ paths:=[]string{filepath.Join(root,stem+".media"),filepath.Join(root,stem+".resume.part"),filepath.Join(root,stem+".resume.json")}
+ for _,p:=range paths{if err=os.WriteFile(p,[]byte("abc"),0600);err!=nil{t.Fatal(err)}}
+ r:=chi.NewRouter();(&Actions{Pool:pool,Engine:engine}).Routes(r)
+ post:=func(path,body string,want int){
+  t.Helper()
+  req:=httptest.NewRequest(http.MethodPost,path,strings.NewReader(body)).WithContext(ctx)
+  w:=httptest.NewRecorder();r.ServeHTTP(w,req)
+  if w.Code!=want{t.Fatalf("%s: got %d want %d: %s",path,w.Code,want,w.Body.String())}
+ }
+ taskPath:="/tasks/"+stem
+ post("/tasks/ignore",`{"ids":[`+stem+`],"confirm":true}`,200)
+ var excluded,cancelled bool
+ if err=pool.QueryRow(ctx,`SELECT EXISTS(SELECT 1 FROM backup_exclusions x JOIN media_files f ON f.message_id=x.message_id WHERE f.id=$1),cancelled_at IS NOT NULL FROM media_files WHERE id=$1`,media).Scan(&excluded,&cancelled);err!=nil||!excluded||!cancelled{t.Fatalf("exclusion not durable: excluded=%v cancelled=%v err=%v",excluded,cancelled,err)}
+ post(taskPath+"/retry","",409)
+ if err=engine.Cleanup(ctx,queue.CleanupArgs{MediaID:media});err!=nil{t.Fatal(err)}
+ for _,p:=range paths{if _,err=os.Stat(p);!os.IsNotExist(err){t.Fatalf("excluded staging file remains: %s (%v)",p,err)}}
+ if _,err=pool.Exec(ctx,"UPDATE river_job SET state='completed',finalized_at=now() WHERE kind='media_cleanup' AND args->>'media_id'=$1",stem);err!=nil{t.Fatal(err)}
+ post(taskPath+"/unignore",`{"confirm":true}`,200)
+ if err=pool.QueryRow(ctx,`SELECT EXISTS(SELECT 1 FROM backup_exclusions x JOIN media_files f ON f.message_id=x.message_id WHERE f.id=$1),cancelled_at IS NOT NULL FROM media_files WHERE id=$1`,media).Scan(&excluded,&cancelled);err!=nil||excluded||!cancelled{t.Fatalf("unignore unexpectedly resumed task: excluded=%v cancelled=%v err=%v",excluded,cancelled,err)}
+}
