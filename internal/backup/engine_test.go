@@ -236,3 +236,31 @@ func TestBackupScopeFilters(t *testing.T){
   if got:=scopeAllows(tc.mode,42,tc.mask,tgservice.Media{MessageID:tc.id,MIME:tc.mime,Key:tc.key});got!=tc.want{t.Fatalf("scope %+v got %v",tc,got)}
  }
 }
+
+ 
+func TestExclusionKey(t *testing.T){
+ if got:=ExclusionKey("document:123");got!="document:123"{t.Fatalf("document key changed: %q",got)}
+ if got:=ExclusionKey("photo:456:y");got!="photo:456:"{t.Fatalf("photo variant was not normalized: %q",got)}
+}
+
+func TestIngestSkipsExcludedMedia(t *testing.T){
+ url:=os.Getenv("TGB_INTEGRATION_DATABASE_URL")
+ if url==""{t.Skip("disposable integration database not configured")}
+ ctx,cancel:=context.WithTimeout(context.Background(),time.Minute);defer cancel()
+ pool,err:=pgxpool.New(ctx,url);if err!=nil{t.Fatal(err)};defer pool.Close()
+ var account,chat,remote,message int64
+ if err=pool.QueryRow(ctx,"INSERT INTO telegram_accounts(api_id,api_hash_ciphertext,enabled) VALUES(123,decode('','hex'),true) RETURNING id").Scan(&account);err!=nil{t.Fatal(err)}
+ if err=pool.QueryRow(ctx,"INSERT INTO telegram_chats(account_id,peer_kind,peer_id,title,enabled) VALUES($1,'chat',9901,'exclusion-test',true) RETURNING id",account).Scan(&chat);err!=nil{t.Fatal(err)}
+ remoteName:="exclusion-test-"+time.Now().Format("20060102150405.000000000")
+ if err=pool.QueryRow(ctx,"INSERT INTO storage_remotes(name,kind,config_ciphertext,enabled) VALUES($1,'test',decode('','hex'),true) RETURNING id",remoteName).Scan(&remote);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"INSERT INTO backup_policies(chat_id,remote_id,enabled,desired_state) VALUES($1,$2,true,'running')",chat,remote);err!=nil{t.Fatal(err)}
+ if err=pool.QueryRow(ctx,"INSERT INTO messages(chat_id,telegram_message_id,sent_at) VALUES($1,42,now()) RETURNING id",chat).Scan(&message);err!=nil{t.Fatal(err)}
+ if _,err=pool.Exec(ctx,"INSERT INTO backup_exclusions(message_id,attachment_key,reason) VALUES($1,'document:55','user')",message);err!=nil{t.Fatal(err)}
+ engine:=&Engine{Pool:pool}
+ event:=tgservice.LiveEvent{AccountID:account,PeerKind:"chat",PeerID:9901,Media:tgservice.Media{
+  MessageID:42,Date:time.Now(),Key:"document:55",Name:"ignored.mp4",MIME:"video/mp4",Size:3,
+ }}
+ if err=engine.IngestLive(ctx,event);err!=nil{t.Fatal(err)}
+ var count int
+ if err=pool.QueryRow(ctx,"SELECT count(*) FROM media_files WHERE message_id=$1",message).Scan(&count);err!=nil||count!=0{t.Fatalf("excluded media was rediscovered: count=%d err=%v",count,err)}
+}

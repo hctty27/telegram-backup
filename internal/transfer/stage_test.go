@@ -20,3 +20,26 @@ func TestStageAndCleanup(t *testing.T){
  if e:=CleanupVerified(root,1,p);e!=nil{t.Fatal(e)}
  if e:=CleanupVerified(root,1,p);e!=nil{t.Fatal(e)}
 }
+
+ 
+func TestCleanupExcluded(t *testing.T){
+ root:=t.TempDir()
+ if err:=os.Chmod(root,0700);err!=nil{t.Fatal(err)}
+ id:=int64(7)
+ media:=filepath.Join(root,"7.media")
+ part:=filepath.Join(root,"7.resume.part")
+ meta:=filepath.Join(root,"7.resume.json")
+ for _,p:=range []string{media,part,meta}{
+  if err:=os.WriteFile(p,[]byte("abc"),0600);err!=nil{t.Fatal(err)}
+ }
+ removed,err:=CleanupExcluded(root,id,media)
+ if err!=nil||removed<=0{t.Fatalf("cleanup excluded: removed=%d err=%v",removed,err)}
+ for _,p:=range []string{media,part,meta}{
+  if _,err=os.Stat(p);!os.IsNotExist(err){t.Fatalf("excluded staging file remains: %s (%v)",p,err)}
+ }
+ if err=os.WriteFile(part,[]byte("partial"),0600);err!=nil{t.Fatal(err)}
+ resumeMu.Lock();activeResumes[part]=true;resumeMu.Unlock()
+ if _,err=CleanupExcluded(root,id,"");err!=ErrResumeActive{t.Fatalf("active resume cleanup error: %v",err)}
+ resumeMu.Lock();delete(activeResumes,part);resumeMu.Unlock()
+ if _,err=CleanupExcluded(root,id,filepath.Join(root,"wrong.media"));err==nil{t.Fatal("accepted an unexpected stored path")}
+}

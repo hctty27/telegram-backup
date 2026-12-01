@@ -165,12 +165,14 @@ func cancelledTransfer()error{return river.JobCancel(errors.New("media cancelled
 func(e *Engine)Download(ctx context.Context,a queue.DownloadArgs)error{
  var account,peerID,hash,msgID,expected int64
  var kind,key,state string
- var enabled,cancelled bool
+ var enabled,cancelled,excluded bool
  err:=e.Pool.QueryRow(ctx,`SELECT c.account_id,c.peer_kind,c.peer_id,coalesce(c.access_hash,0),m.telegram_message_id,
- f.attachment_key,coalesce(f.expected_bytes,0),f.state,coalesce(p.desired_state='running' OR p.desired_state='legacy_partial' AND p.download_enabled,false),f.cancelled_at IS NOT NULL FROM media_files f JOIN messages m ON m.id=f.message_id
- JOIN telegram_chats c ON c.id=m.chat_id LEFT JOIN backup_policies p ON p.chat_id=c.id WHERE f.id=$1`,a.MediaID).Scan(&account,&kind,&peerID,&hash,&msgID,&key,&expected,&state,&enabled,&cancelled)
+ f.attachment_key,coalesce(f.expected_bytes,0),f.state,coalesce(p.desired_state='running' OR p.desired_state='legacy_partial' AND p.download_enabled,false),f.cancelled_at IS NOT NULL,
+ EXISTS(SELECT 1 FROM backup_exclusions x WHERE x.message_id=f.message_id AND x.attachment_key=CASE WHEN left(f.attachment_key,6)='photo:' THEN regexp_replace(f.attachment_key,'[^:]+$','') ELSE f.attachment_key END)
+ FROM media_files f JOIN messages m ON m.id=f.message_id
+ JOIN telegram_chats c ON c.id=m.chat_id LEFT JOIN backup_policies p ON p.chat_id=c.id WHERE f.id=$1`,a.MediaID).Scan(&account,&kind,&peerID,&hash,&msgID,&key,&expected,&state,&enabled,&cancelled,&excluded)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
- if cancelled{return cancelledTransfer()}
+ if cancelled||excluded{return cancelledTransfer()}
  if state!="discovered"&&state!="downloading"&&state!="retry_wait"{return nil}
  if err=transferPaused(enabled);err!=nil{return err}
  if expected<=0||expected>e.MaxFile{
@@ -213,10 +215,11 @@ func(e *Engine)Download(ctx context.Context,a queue.DownloadArgs)error{
 func(e *Engine)Upload(ctx context.Context,a queue.UploadArgs)error{
  var media,expected int64
  var local,remote,key,state string
- var enabled,cancelled bool
- err:=e.Pool.QueryRow(ctx,`SELECT f.id,coalesce(f.expected_bytes,0),coalesce(f.local_path,''),r.name,p.remote_path,p.state,coalesce(b.desired_state='running' OR b.desired_state='legacy_partial' AND b.upload_enabled,false),f.cancelled_at IS NOT NULL
- FROM media_replicas p JOIN media_files f ON f.id=p.media_id JOIN messages m ON m.id=f.message_id LEFT JOIN backup_policies b ON b.chat_id=m.chat_id JOIN storage_remotes r ON r.id=p.remote_id WHERE p.id=$1`,a.ReplicaID).Scan(&media,&expected,&local,&remote,&key,&state,&enabled,&cancelled)
- if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err};if cancelled{return cancelledTransfer()};if state=="verified"{return nil}
+ var enabled,cancelled,excluded bool
+ err:=e.Pool.QueryRow(ctx,`SELECT f.id,coalesce(f.expected_bytes,0),coalesce(f.local_path,''),r.name,p.remote_path,p.state,coalesce(b.desired_state='running' OR b.desired_state='legacy_partial' AND b.upload_enabled,false),f.cancelled_at IS NOT NULL,
+ EXISTS(SELECT 1 FROM backup_exclusions x WHERE x.message_id=f.message_id AND x.attachment_key=CASE WHEN left(f.attachment_key,6)='photo:' THEN regexp_replace(f.attachment_key,'[^:]+$','') ELSE f.attachment_key END)
+ FROM media_replicas p JOIN media_files f ON f.id=p.media_id JOIN messages m ON m.id=f.message_id LEFT JOIN backup_policies b ON b.chat_id=m.chat_id JOIN storage_remotes r ON r.id=p.remote_id WHERE p.id=$1`,a.ReplicaID).Scan(&media,&expected,&local,&remote,&key,&state,&enabled,&cancelled,&excluded)
+ if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err};if cancelled||excluded{return cancelledTransfer()};if state=="verified"{return nil}
  if err=transferPaused(enabled);err!=nil{return err}
  if local!=filepath.Join(e.Root,fmt.Sprintf("%d.media",media)){return e.recordTransferFailure(ctx,media,"upload",errors.New("unexpected staging path"))}
  info,err:=os.Lstat(local);if err!=nil||!info.Mode().IsRegular()||info.Size()!=expected{return e.recordTransferFailure(ctx,media,"upload",errors.New("staged file missing or changed"))}
@@ -238,21 +241,46 @@ func(e *Engine)Upload(ctx context.Context,a queue.UploadArgs)error{
 func(e *Engine)Cleanup(ctx context.Context,a queue.CleanupArgs)error{
  tx,err:=e.Pool.Begin(ctx);if err!=nil{return err};defer tx.Rollback(ctx)
  var local string
- err=tx.QueryRow(ctx,`SELECT f.local_path FROM media_files f WHERE f.id=$1 AND f.state='cleanup_pending'
- AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=f.id)
- AND NOT EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=f.id AND p.state<>'verified') FOR UPDATE`,a.MediaID).Scan(&local)
+ var excluded bool
+ err=tx.QueryRow(ctx,`SELECT coalesce(f.local_path,''),EXISTS(
+  SELECT 1 FROM backup_exclusions x WHERE x.message_id=f.message_id
+  AND x.attachment_key=CASE WHEN left(f.attachment_key,6)='photo:' THEN regexp_replace(f.attachment_key,'[^:]+$','') ELSE f.attachment_key END)
+ FROM media_files f WHERE f.id=$1 AND (
+  EXISTS(SELECT 1 FROM backup_exclusions x WHERE x.message_id=f.message_id
+   AND x.attachment_key=CASE WHEN left(f.attachment_key,6)='photo:' THEN regexp_replace(f.attachment_key,'[^:]+$','') ELSE f.attachment_key END)
+  OR (f.state='cleanup_pending' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=f.id)
+   AND NOT EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=f.id AND p.state<>'verified'))
+ ) FOR UPDATE OF f`,a.MediaID).Scan(&local,&excluded)
  if errors.Is(err,pgx.ErrNoRows){return nil};if err!=nil{return err}
+ if excluded{
+  var active bool
+  err=tx.QueryRow(ctx,`SELECT EXISTS(SELECT 1 FROM river_job j WHERE j.state IN ('available','pending','running','retryable','scheduled')
+   AND ((j.kind='media_download' AND j.args->>'media_id'=$1::bigint::text)
+    OR (j.kind='media_upload' AND EXISTS(SELECT 1 FROM media_replicas p WHERE p.media_id=$1 AND p.id::text=j.args->>'replica_id'))))`,a.MediaID).Scan(&active)
+  if err!=nil{return err}
+  if active{return river.JobSnooze(5*time.Second)}
+  if _,err=transfer.CleanupExcluded(e.Root,a.MediaID,local);err!=nil{
+   if errors.Is(err,transfer.ErrResumeActive){return river.JobSnooze(5*time.Second)}
+   return err
+  }
+  if _,err=tx.Exec(ctx,`UPDATE media_files SET local_path=NULL,staged_bytes=0,updated_at=now()
+   WHERE id=$1 AND EXISTS(SELECT 1 FROM backup_exclusions x WHERE x.message_id=media_files.message_id
+    AND x.attachment_key=CASE WHEN left(media_files.attachment_key,6)='photo:' THEN regexp_replace(media_files.attachment_key,'[^:]+$','') ELSE media_files.attachment_key END)`,a.MediaID);err!=nil{return err}
+  return tx.Commit(ctx)
+ }
  if err=transfer.CleanupVerified(e.Root,a.MediaID,local);err!=nil{return err}
  if _,err=tx.Exec(ctx,"UPDATE media_files SET state='completed',local_path=NULL,staged_bytes=0,last_error=NULL,updated_at=now() WHERE id=$1",a.MediaID);err!=nil{return err}
  return tx.Commit(ctx)
 }
-
 func(e *Engine)ingest(ctx context.Context,tx pgx.Tx,chatID,account int64,kind string,peerID,remote int64,m tgservice.Media,live bool)error{
  var err error
   var message,media,replica int64
   err=tx.QueryRow(ctx,`INSERT INTO messages(chat_id,telegram_message_id,sent_at,grouped_id,message_text) VALUES($1,$2,$3,$4,$5)
   ON CONFLICT(chat_id,telegram_message_id) DO UPDATE SET sent_at=EXCLUDED.sent_at,grouped_id=EXCLUDED.grouped_id,message_text=EXCLUDED.message_text RETURNING id`,chatID,m.MessageID,m.Date,m.GroupedID,m.Text).Scan(&message)
   if err!=nil{return err}
+  var excluded bool
+  if err=tx.QueryRow(ctx,"SELECT EXISTS(SELECT 1 FROM backup_exclusions WHERE message_id=$1 AND attachment_key=$2)",message,ExclusionKey(m.Key)).Scan(&excluded);err!=nil{return err}
+  if excluded{return nil}
   // A photo's variant is part of its historical key. Do not create another
   // archive object for the same photo merely because selection changed.
   if strings.HasPrefix(m.Key,"photo:"){
