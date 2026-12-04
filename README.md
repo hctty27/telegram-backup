@@ -130,3 +130,12 @@ curl -fsS -H "Authorization: Bearer $TGB_ADMIN_TOKEN" http://127.0.0.1:8080/api/
 ```
 
 `/api/version` 要求管理令牌，`/api/health` 仅返回服务名与存活状态。未配置数据库时服务启动失败，而不是启动无业务功能的预览服务；明确设置 `TGB_ENABLE_WORKERS=false` 的只读运维模式仍保留。本地未注入构建参数时显示 local、unknown 和空构建时间。
+
+## 官网与隐私政策
+
+官网和隐私政策作为独立静态站点维护，源码位于 [`website/`](./website/)：
+- 官网：<https://tg-backup.hcsi.cc/>
+- 隐私政策：<https://tg-backup.hcsi.cc/privacy>
+- 本地预览与部署说明：[website/README.md](./website/README.md)
+
+官网由 Cloudflare Worker `tg-backup-site` 提供服务，不依赖本项目的 Go API、数据库或 Docker 容器。
