@@ -41,6 +41,7 @@ assert.equal(
 assert.match(robots, /User-agent: \*/);
 assert.match(robots, /Allow: \/\s*$/);
 assert.match(worker, /env\.ASSETS\.fetch/);
+assert.match(worker, /\/index\.html/);
 assert.match(worker, /\/privacy\.html/);
 assert.match(worker, /Method Not Allowed/);
 assert.match(worker, /404 Not Found/);
