@@ -47,3 +47,17 @@ Worker 名称固定为 `tg-backup-site`。生产自定义域名由 Cloudflare Wo
 - 仅允许 GET / HEAD；其他方法返回 HTTP 405
 
 静态资源由 Cloudflare Workers Assets 提供，Worker 负责干净的隐私政策路由、404/405 和安全响应头。
+
+
+## GitHub 自动部署
+
+Cloudflare Workers Builds 已连接到本仓库：
+
+- 生产分支：`main`
+- Worker：`tg-backup-site`
+- 项目根目录：`website/`
+- 仅当 `website/` 下的文件发生变化时触发构建。
+- 合并到 `main` 后自动部署生产 Worker。
+- 非生产分支使用独立的 Worker Preview，不直接覆盖生产域名。
+
+生产自定义域名仍由 Cloudflare 中现有的 `tg-backup-site` Worker 绑定管理。
