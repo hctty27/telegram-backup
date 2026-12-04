@@ -175,6 +175,8 @@ func NewApplicationRouter(pool *pgxpool.Pool,token string,adminAssets,siteAssets
    }
    siteFileServer.ServeHTTP(w,target)
   })
+  r.Get("/",siteHandler)
+  r.Head("/",siteHandler)
   r.Get("/*",siteHandler)
   r.Head("/*",siteHandler)
  }else{
