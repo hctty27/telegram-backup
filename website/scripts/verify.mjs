@@ -49,5 +49,6 @@ assert.match(worker, /content-security-policy/);
 assert.match(wrangler, /name = "tg-backup-site"/);
 assert.match(wrangler, /directory = "\.\/public"/);
 assert.match(wrangler, /run_worker_first = true/);
+assert.match(wrangler, /\[previews\]/);
 
 console.log("TelegramBackup website checks passed.");
