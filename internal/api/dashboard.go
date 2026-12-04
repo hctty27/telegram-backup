@@ -16,7 +16,11 @@ import(
 )
 
 func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional ...func(chi.Router))(http.Handler,error){
- if pool==nil||assets==nil{return nil,errors.New("database and assets required")}
+ return NewApplicationRouter(pool,token,assets,nil,additional...)
+}
+
+func NewApplicationRouter(pool *pgxpool.Pool,token string,adminAssets,siteAssets fs.FS, additional ...func(chi.Router))(http.Handler,error){
+ if pool==nil||adminAssets==nil{return nil,errors.New("database and admin assets required")}
  if len(token)<8{return nil,errors.New("admin token must be at least 8 bytes")}
  auth,err:=newAdminAuth(pool,token);if err!=nil{return nil,err}
  r:=chi.NewRouter()
@@ -126,19 +130,64 @@ func NewDashboardRouter(pool *pgxpool.Pool,token string,assets fs.FS, additional
   r.Post("/auth/login",auth.login)
   r.Post("/auth/logout",auth.logout)
  })
- fileServer:=http.FileServerFS(assets)
- r.Get("/*",func(w http.ResponseWriter,r *http.Request){
-  if strings.HasPrefix(r.URL.Path,"/api/")||r.URL.Path=="/api"{http.NotFound(w,r);return}
-  w.Header().Set("X-Content-Type-Options","nosniff")
-  w.Header().Set("Referrer-Policy","no-referrer")
-  w.Header().Set("X-Frame-Options","DENY")
-  if r.URL.Path=="/"||!strings.HasPrefix(r.URL.Path,"/assets/"){
-   w.Header().Set("Cache-Control","no-store")
-   http.ServeFileFS(w,r,assets,"index.html");return
+ adminFileServer:=http.StripPrefix("/admin/",http.FileServerFS(adminAssets))
+ adminHandler:=http.HandlerFunc(func(w http.ResponseWriter,req *http.Request){
+  setAdminHeaders(w)
+  relative:=strings.TrimPrefix(req.URL.Path,"/admin/")
+  if relative!=""&&relative!="index.html"{
+   if info,statErr:=fs.Stat(adminAssets,relative);statErr==nil&&!info.IsDir(){
+    if strings.HasPrefix(relative,"assets/"){w.Header().Set("Cache-Control","public, max-age=31536000, immutable")}
+    adminFileServer.ServeHTTP(w,req)
+    return
+   }
+   if strings.HasPrefix(relative,"assets/")||strings.Contains(relative,"."){http.NotFound(w,req);return}
   }
-  fileServer.ServeHTTP(w,r)
+  http.ServeFileFS(w,req,adminAssets,"index.html")
  })
+ redirectAdmin:=func(w http.ResponseWriter,req *http.Request){http.Redirect(w,req,"/admin/",http.StatusPermanentRedirect)}
+ r.Get("/admin",redirectAdmin)
+ r.Head("/admin",redirectAdmin)
+ r.Get("/admin/*",adminHandler)
+ r.Head("/admin/*",adminHandler)
+
+ if siteAssets!=nil{
+  siteFileServer:=http.FileServerFS(siteAssets)
+  siteHandler:=http.HandlerFunc(func(w http.ResponseWriter,req *http.Request){
+   w.Header().Set("X-Content-Type-Options","nosniff")
+   w.Header().Set("X-Frame-Options","DENY")
+   w.Header().Set("Referrer-Policy","strict-origin-when-cross-origin")
+   w.Header().Set("Permissions-Policy","camera=(), microphone=(), geolocation=()")
+   target:=req.Clone(req.Context())
+   u:=*req.URL
+   if u.Path=="/privacy"||u.Path=="/privacy/"{u.Path="/privacy.html"}
+   target.URL=&u
+   switch req.URL.Path{
+   case "/","/privacy","/privacy/":
+    w.Header().Set("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+    w.Header().Set("Cache-Control","public, max-age=300")
+   case "/robots.txt":
+    w.Header().Set("Cache-Control","public, max-age=3600")
+   default:
+    w.Header().Set("Cache-Control","public, max-age=3600")
+   }
+   siteFileServer.ServeHTTP(w,target)
+  })
+  r.Get("/",siteHandler)
+  r.Head("/",siteHandler)
+  r.Get("/*",siteHandler)
+  r.Head("/*",siteHandler)
+ }else{
+  r.Get("/*",http.NotFoundHandler().ServeHTTP)
+  r.Head("/*",http.NotFoundHandler().ServeHTTP)
+ }
  return r,nil
+}
+
+func setAdminHeaders(w http.ResponseWriter){
+ w.Header().Set("X-Content-Type-Options","nosniff")
+ w.Header().Set("Referrer-Policy","no-referrer")
+ w.Header().Set("X-Frame-Options","DENY")
+ w.Header().Set("Cache-Control","no-store")
 }
 
 // The source view is local database only; never performs a Telegram RPC.

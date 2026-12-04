@@ -14,6 +14,8 @@ RUN --mount=type=cache,target=/go/pkg/mod,sharing=locked go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 COPY web/assets.go ./web/assets.go
+COPY website/assets.go ./website/assets.go
+COPY website/public/ ./website/public/
 COPY --from=frontend /src/web/dist ./web/dist
 ARG TGB_VERSION=local
 ARG TGB_COMMIT=unknown

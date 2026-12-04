@@ -6,6 +6,7 @@ import (
  "net/http"
  "net/http/httptest"
  "os"
+ "strings"
  "testing"
  "testing/fstest"
  "github.com/jackc/pgx/v5/pgxpool"
@@ -83,4 +84,59 @@ func TestMediaPaginationDatabase(t *testing.T){
   if w.Code!=200||json.Unmarshal(w.Body.Bytes(),&result)!=nil{t.Fatalf("query %s: %d %s",tc.query,w.Code,w.Body.String())}
   if result.Total!=tc.total||len(result.Rows)!=tc.n||(tc.n>0&&result.Rows[0].ID!=tc.first){t.Fatalf("query %s: %+v",tc.query,result)}
  }
+}
+
+
+func TestApplicationStaticRoutes(t *testing.T) {
+ pool,err:=pgxpool.New(context.Background(),"postgres://unused:unused@127.0.0.1:1/unused")
+ if err!=nil{t.Fatal(err)}
+ defer pool.Close()
+
+ admin:=fstest.MapFS{
+  "index.html":&fstest.MapFile{Data:[]byte("<html>admin shell</html>")},
+  "assets/app.js":&fstest.MapFile{Data:[]byte("console.log('admin bundle')")},
+ }
+ site:=fstest.MapFS{
+  "index.html":&fstest.MapFile{Data:[]byte("<html>public homepage</html>")},
+  "privacy.html":&fstest.MapFile{Data:[]byte("<html>privacy policy</html>")},
+  "robots.txt":&fstest.MapFile{Data:[]byte("User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\n")},
+ }
+ handler,err:=NewApplicationRouter(pool,"12345678",admin,site)
+ if err!=nil{t.Fatal(err)}
+
+ cases:=[]struct{
+  path string
+  status int
+  body string
+  header string
+  headerValue string
+ }{
+  {"/",http.StatusOK,"public homepage","Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"},
+  {"/privacy",http.StatusOK,"privacy policy","Content-Type","text/html; charset=utf-8"},
+  {"/privacy/",http.StatusOK,"privacy policy","Content-Type","text/html; charset=utf-8"},
+  {"/robots.txt",http.StatusOK,"Disallow: /admin","Cache-Control","public, max-age=3600"},
+  {"/admin/",http.StatusOK,"admin shell","Cache-Control","no-store"},
+  {"/admin/overview",http.StatusOK,"admin shell","Cache-Control","no-store"},
+  {"/admin/assets/app.js",http.StatusOK,"admin bundle","Cache-Control","public, max-age=31536000, immutable"},
+  {"/admin/assets/missing.js",http.StatusNotFound,"404","X-Content-Type-Options","nosniff"},
+  {"/unknown-page",http.StatusNotFound,"404","",""},
+  {"/api/overview",http.StatusUnauthorized,"","",""},
+ }
+ for _,tc:=range cases{
+  t.Run(tc.path,func(t *testing.T){
+   w:=httptest.NewRecorder()
+   handler.ServeHTTP(w,httptest.NewRequest(http.MethodGet,tc.path,nil))
+   if w.Code!=tc.status{t.Fatalf("status=%d want=%d body=%s",w.Code,tc.status,w.Body.String())}
+   if tc.body!=""&&!strings.Contains(w.Body.String(),tc.body){t.Fatalf("body %q does not contain %q",w.Body.String(),tc.body)}
+   if tc.header!=""&&w.Header().Get(tc.header)!=tc.headerValue{t.Fatalf("%s=%q want %q",tc.header,w.Header().Get(tc.header),tc.headerValue)}
+  })
+ }
+
+ w:=httptest.NewRecorder()
+ handler.ServeHTTP(w,httptest.NewRequest(http.MethodGet,"/admin",nil))
+ if w.Code!=http.StatusPermanentRedirect||w.Header().Get("Location")!="/admin/"{t.Fatalf("admin redirect: %d %q",w.Code,w.Header().Get("Location"))}
+
+ w=httptest.NewRecorder()
+ handler.ServeHTTP(w,httptest.NewRequest(http.MethodHead,"/privacy",nil))
+ if w.Code!=http.StatusOK||w.Body.Len()!=0{t.Fatalf("privacy HEAD: %d body=%q",w.Code,w.Body.String())}
 }

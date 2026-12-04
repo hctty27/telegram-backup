@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
-const [home, privacy, robots, worker, wrangler] = await Promise.all([
+const [home, privacy, robots, router, main, vite, dockerfile] = await Promise.all([
   readFile(new URL("../public/index.html", import.meta.url), "utf8"),
   readFile(new URL("../public/privacy.html", import.meta.url), "utf8"),
   readFile(new URL("../public/robots.txt", import.meta.url), "utf8"),
-  readFile(new URL("../src/index.js", import.meta.url), "utf8"),
-  readFile(new URL("../wrangler.toml", import.meta.url), "utf8"),
+  readFile(new URL("../../internal/api/dashboard.go", import.meta.url), "utf8"),
+  readFile(new URL("../../cmd/server/main.go", import.meta.url), "utf8"),
+  readFile(new URL("../../web/vite.config.ts", import.meta.url), "utf8"),
+  readFile(new URL("../../Dockerfile", import.meta.url), "utf8"),
 ]);
 
 function block(source, startMarker, endMarker) {
@@ -22,8 +24,9 @@ assert.match(privacy, /<title>隐私政策/);
 assert.match(privacy, /https:\/\/tg-backup\.hcsi\.cc\/privacy/);
 assert.match(privacy, /https:\/\/www\.googleapis\.com\/auth\/drive/);
 assert.match(privacy, /Google API Services User Data Policy/);
-assert.doesNotMatch(home, /testnb\.me/i);
-assert.doesNotMatch(privacy, /testnb\.me/i);
+assert.match(privacy, /Cloudflare DNS、Tunnel/);
+assert.doesNotMatch(home, /testnb\.me|tgb\.hcsi\.cc/i);
+assert.doesNotMatch(privacy, /testnb\.me|tgb\.hcsi\.cc|Cloudflare Workers/i);
 
 const homeHeader = block(home, "<header>", "</header>");
 const privacyHeader = block(privacy, "<header>", "</header>");
@@ -39,16 +42,18 @@ assert.equal(
 );
 
 assert.match(robots, /User-agent: \*/);
-assert.match(robots, /Allow: \/\s*$/);
-assert.match(worker, /env\.ASSETS\.fetch/);
-assert.match(worker, /\/index\.html/);
-assert.match(worker, /\/privacy\.html/);
-assert.match(worker, /Method Not Allowed/);
-assert.match(worker, /404 Not Found/);
-assert.match(worker, /content-security-policy/);
-assert.match(wrangler, /name = "tg-backup-site"/);
-assert.match(wrangler, /directory = "\.\/public"/);
-assert.match(wrangler, /run_worker_first = true/);
-assert.match(wrangler, /\[previews\]/);
+assert.ok(robots.includes("Allow: /"));
+assert.ok(robots.includes("Disallow: /admin"));
+assert.ok(robots.includes("Disallow: /api/"));
+assert.ok(router.includes('r.Get("/admin/*",adminHandler)'));
+assert.ok(router.includes('r.Get("/",siteHandler)'));
+assert.doesNotMatch(router, /u\.Path="\/index\.html"/);
+assert.ok(router.includes('r.Get("/*",siteHandler)'));
+assert.match(router, /\/privacy\.html/);
+assert.match(main, /website\.Assets\(\)/);
+assert.match(main, /NewApplicationRouter/);
+assert.match(vite, /base:"\/admin\/"/);
+assert.match(dockerfile, /COPY website\/assets\.go/);
+assert.match(dockerfile, /COPY website\/public\//);
 
-console.log("TelegramBackup website checks passed.");
+console.log("TelegramBackup website and unified-route checks passed.");
