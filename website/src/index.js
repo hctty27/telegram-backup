@@ -29,8 +29,11 @@ export default {
     const url = new URL(request.url);
     const assetURL = new URL(url);
 
-    // Keep the public privacy URL clean while storing a normal HTML file.
-    if (url.pathname === "/privacy" || url.pathname === "/privacy/") {
+    // Resolve the root explicitly because html_handling is set to "none".
+    if (url.pathname === "/" || url.pathname === "") {
+      assetURL.pathname = "/index.html";
+    } else if (url.pathname === "/privacy" || url.pathname === "/privacy/") {
+      // Keep the public privacy URL clean while storing a normal HTML file.
       assetURL.pathname = "/privacy.html";
     }
 
