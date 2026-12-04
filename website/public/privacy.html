@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="TelegramBackup 隐私政策，说明 Telegram 数据和 Google Drive 用户数据的访问、使用、存储及控制方式。">
+<meta name="theme-color" content="#0b1220">
+<link rel="canonical" href="https://tg-backup.hcsi.cc/privacy">
+<title>隐私政策 — TelegramBackup</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1220;--line:#2b405d;--text:#edf4ff;--muted:#b5c4d7;--blue:#8dbbff;--max:850px}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 82% -10%,#1b3d68 0,transparent 40%),var(--bg);color:var(--text);font:16px/1.8 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}.wrap{width:min(var(--max),calc(100% - 40px));margin-inline:auto}
+header{height:72px;border-bottom:1px solid #ffffff16;display:flex;align-items:center}.brand{font-weight:760;font-size:18px}.back{margin-left:auto;color:var(--muted);font-size:14px}
+main{padding:54px 0 76px}h1{font-size:clamp(34px,5vw,46px);line-height:1.2;letter-spacing:-1px;margin:0 0 9px}.updated{font-size:13px;color:var(--muted);margin-bottom:28px}
+.summary{padding:18px 20px;background:#13243a;border:1px solid #304a69;border-radius:13px;color:#c7d5e6;margin-bottom:30px}
+h2{font-size:21px;line-height:1.35;margin:32px 0 8px}p,li{color:#c1ccdb}ul{padding-left:23px}li{margin:7px 0}code{color:#b9d5ff;overflow-wrap:anywhere}
+footer{border-top:1px solid #ffffff16;padding:22px 0 32px;color:var(--muted);font-size:13px}
+
+/* Shared site chrome: keep the privacy page aligned with the homepage. */
+.wrap{width:min(1080px,calc(100% - 44px));margin-inline:auto}
+header{height:76px;border-bottom:1px solid #ffffff13;display:flex;align-items:center}
+.nav{display:flex;align-items:center;gap:28px}
+.brand{display:flex;align-items:center;gap:11px;font-size:18px;font-weight:760;letter-spacing:-.3px}
+.mark{display:grid;place-items:center;width:34px;height:34px;border-radius:11px;background:linear-gradient(145deg,#4d9cff,#2863c8);box-shadow:0 6px 22px #2863c844}
+.mark svg{width:19px;height:19px}
+nav{margin-left:auto;display:flex;gap:25px;font-size:14px;color:var(--muted)}
+main.policy-content{max-width:850px;padding:54px 0 76px}
+.bottom{display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap;border-top:1px solid #ffffff16;padding:25px 0 34px;color:var(--muted);font-size:13px}
+.footer-links{display:flex;gap:20px;flex-wrap:wrap}
+@media(max-width:520px){
+  .wrap{width:min(1080px,calc(100% - 32px))}
+  header{height:66px}
+  nav{gap:14px;font-size:12px}
+  .brand{font-size:16px}
+}
+
+</style>
+</head>
+<body>
+<header><div class="wrap nav">
+<a class="brand" href="/" aria-label="TelegramBackup 首页"><span class="mark"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m3 11.3 17.2-7.1c.8-.3 1.5.4 1.2 1.2l-6.6 16.1c-.3.8-1.4.8-1.8 0l-2.7-5.2-5.2-2.7c-.8-.4-.8-1.5-.1-1.9Z" fill="white"/><path d="m10.3 16.3 4.8-4.8" stroke="#2863c8" stroke-width="1.5" stroke-linecap="round"/></svg></span>TelegramBackup</a>
+<nav><a href="/#features">功能</a><a href="https://github.com/hctty27/telegram-backup/blob/main/README.md" target="_blank" rel="noopener noreferrer">部署文档 ↗</a><a href="/privacy">隐私政策</a></nav>
+</div></header>
+<main class="wrap policy-content">
+<h1>隐私政策</h1>
+<div class="updated">最后更新：2026 年 12 月 4 日</div>
+<div class="summary">TelegramBackup 是一款自托管备份软件。项目官网只提供介绍和政策文本；实际 Telegram 会话处理、Google Drive 授权及文件上传由部署者自己运行的服务器执行。部署者负责其所运行实例中的数据和访问控制。</div>
+<h2>1. 适用范围</h2>
+<p>本政策适用于 TelegramBackup 项目官网，以及使用本项目源码自行部署的备份软件。官网不提供用户登录、媒体上传或文件浏览功能。自托管实例由各自部署者管理；如果你使用他人运营的实例，应同时了解该实例运营者自己的隐私说明。</p>
+<h2>2. 处理的数据</h2>
+<p>根据部署者启用的功能，备份软件可能处理：</p>
+<ul>
+<li><strong>Telegram 数据：</strong>部署者登录的 Telegram 账号会话信息，以及其选择备份的群组或聊天中的媒体文件、消息标识、聊天标识、时间、文件名、文件大小和媒体类型等必要元数据。</li>
+<li><strong>Google 授权数据：</strong>Google OAuth 返回的访问令牌、刷新令牌，以及部署者配置的 OAuth 客户端信息。令牌和 Drive 配置在应用数据库中以加密形式保存。</li>
+<li><strong>Google Drive 文件信息：</strong>备份目录和文件的 ID、名称、父目录、大小、校验信息及上传会话状态，用于创建目录、上传、恢复和验证备份。</li>
+<li><strong>运行数据：</strong>任务状态、同步进度、错误日志、必要的配置和本地下载缓存，用于任务恢复、排错和磁盘管理。</li>
+<li><strong>官网请求数据：</strong>访问官网时，Cloudflare 作为网站基础设施提供商可能按其服务规则处理 IP 地址、请求头、时间和安全事件等基本 HTTP 请求信息。</li>
+</ul>
+<h2>3. Google Drive 权限及用途</h2>
+<p>当前代码在 Google OAuth 授权时请求 <code>https://www.googleapis.com/auth/drive</code>（Drive 全权限范围），而不是较窄的 <code>drive.file</code>。这意味着从 Google 授权范围看，应用可能获得对授权 Google Drive 账号中更广泛文件的访问能力。请在授权前仔细阅读 Google 的授权提示，只授权你信任的自托管实例。</p>
+<p>软件的预期用途是对部署者配置的备份云盘和目录执行必要操作，包括查询已存在的备份目录和文件、创建备份目录、上传媒体文件、读取文件元数据并校验上传结果。应用不会为了广告、用户画像、出售数据或模型训练而使用 Google 用户数据。软件在上传校验成功后清理的是服务器本地缓存；不会因此自动删除 Google Drive 中已完成的备份文件。</p>
+<p>Google 用户数据的访问、使用和转移应遵循 <a href="https://developers.google.com/terms/api-services-user-data-policy" target="_blank" rel="noopener noreferrer">Google API Services User Data Policy</a>，包括其中的 Limited Use 要求。</p>
+<h2>4. 数据存储与保留</h2>
+<ul>
+<li>Telegram 媒体由部署者自己的服务器下载，并上传到部署者授权的 Google Drive。</li>
+<li>任务数据库会保留恢复备份所需的账号、会话、消息、文件元数据及任务状态，直到部署者按自己的运维策略清理。</li>
+<li>Google OAuth 的 Drive 配置和令牌在应用数据库中加密保存；部署者必须妥善保管服务器上的加密密钥、数据库和管理员凭据。</li>
+<li>上传并校验成功后，软件可清理服务器上的本地下载缓存；已上传到 Google Drive 的文件仍由 Drive 账号所有者控制。</li>
+<li>官网本身不接收 Telegram 媒体、Google Drive 文件或 OAuth 令牌。</li>
+</ul>
+<h2>5. 数据共享与第三方服务</h2>
+<p>备份功能需要与 Telegram 服务通信以获取部署者选择的会话内容，并与 Google API 通信以完成 Drive 授权和文件上传。官网托管于 Cloudflare Workers，Cloudflare 可能处理提供网页、安全防护和网络传输所需的基础请求数据。项目维护者不通过官网收集备份内容，也不出售或出租 Google 用户数据。</p>
+<p>自托管实例的服务器供应商、网络服务商及其日志策略由该实例的部署者选择和管理。部署者应自行审查其所使用的第三方服务及所在地区的适用法律。</p>
+<h2>6. 安全</h2>
+<p>Google Drive OAuth 配置和令牌在应用数据库中加密保存。除此之外，服务器系统、数据库、Telegram 会话凭据、管理员令牌、备份缓存和网络访问控制均由部署者负责保护。建议使用 HTTPS、限制服务器管理入口、及时更新系统和软件，并安全备份加密密钥。任何联网系统都无法保证绝对安全。</p>
+<h2>7. 用户控制与删除</h2>
+<ul>
+<li>可以在 <a href="https://myaccount.google.com/connections" target="_blank" rel="noopener noreferrer">Google 账号第三方应用连接管理</a> 中撤销 Google 授权。</li>
+<li>可以在 Google Drive 中查看并自行删除已上传的备份文件。</li>
+<li>可以要求自托管实例的部署者删除本地数据库、任务记录、日志、缓存和相关凭据；如果你是部署者，可在停止服务并备份必要数据后自行处理。</li>
+<li>撤销 Google 授权后，软件将无法继续访问该 Google Drive，除非重新授权。</li>
+</ul>
+<h2>8. 政策更新</h2>
+<p>当软件的数据处理方式或适用要求发生变化时，本政策可能更新。更新版本会发布在本页面，并注明最后更新日期。</p>
+<h2>9. 联系方式</h2>
+<p>有关开源项目本身的问题，请通过 <a href="https://github.com/hctty27/telegram-backup/issues" target="_blank" rel="noopener noreferrer">GitHub Issues</a> 联系项目维护者。有关某个自托管实例中数据处理的问题，请联系该实例的部署者。</p>
+</main>
+<footer class="wrap bottom"><span>© 2026 TelegramBackup · 自托管开源项目</span><div class="footer-links"><a href="https://github.com/hctty27/telegram-backup" target="_blank" rel="noopener noreferrer">GitHub</a><a href="https://github.com/hctty27/telegram-backup/blob/main/docs/operations.md" target="_blank" rel="noopener noreferrer">运维文档</a><a href="https://github.com/hctty27/telegram-backup/issues" target="_blank" rel="noopener noreferrer">问题反馈</a><a href="/privacy">隐私政策</a></div></footer>
+</body></html>
