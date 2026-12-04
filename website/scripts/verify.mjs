@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
-const [home, privacy, robots, router, main, vite, dockerfile] = await Promise.all([
+const [home, privacy, robots, sitemap, router, main, vite, dockerfile] = await Promise.all([
   readFile(new URL("../public/index.html", import.meta.url), "utf8"),
   readFile(new URL("../public/privacy.html", import.meta.url), "utf8"),
   readFile(new URL("../public/robots.txt", import.meta.url), "utf8"),
+  readFile(new URL("../public/sitemap.xml", import.meta.url), "utf8"),
   readFile(new URL("../../internal/api/dashboard.go", import.meta.url), "utf8"),
   readFile(new URL("../../cmd/server/main.go", import.meta.url), "utf8"),
   readFile(new URL("../../web/vite.config.ts", import.meta.url), "utf8"),
@@ -45,6 +46,14 @@ assert.match(robots, /User-agent: \*/);
 assert.ok(robots.includes("Allow: /"));
 assert.ok(robots.includes("Disallow: /admin"));
 assert.ok(robots.includes("Disallow: /api/"));
+assert.ok(robots.includes("Sitemap: https://tg-backup.hcsi.cc/sitemap.xml"));
+assert.doesNotMatch(robots, /testnb\\.me|tgb\\.hcsi\\.cc/i);
+const sitemapURLs = [...sitemap.matchAll(/<loc>([^<]+)<\\/loc>/g)].map((match) => match[1]);
+assert.deepEqual(sitemapURLs, [
+  "https://tg-backup.hcsi.cc/",
+  "https://tg-backup.hcsi.cc/privacy",
+]);
+assert.doesNotMatch(sitemap, /testnb\\.me|tgb\\.hcsi\\.cc/i);
 assert.ok(router.includes('r.Get("/admin/*",adminHandler)'));
 assert.ok(router.includes('r.Get("/",siteHandler)'));
 assert.doesNotMatch(router, /u\.Path="\/index\.html"/);
