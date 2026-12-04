@@ -47,6 +47,7 @@ assert.ok(robots.includes("Disallow: /admin"));
 assert.ok(robots.includes("Disallow: /api/"));
 assert.ok(router.includes('r.Get("/admin/*",adminHandler)'));
 assert.ok(router.includes('r.Get("/",siteHandler)'));
+assert.doesNotMatch(router, /u\.Path="\/index\.html"/);
 assert.ok(router.includes('r.Get("/*",siteHandler)'));
 assert.match(router, /\/privacy\.html/);
 assert.match(main, /website\.Assets\(\)/);

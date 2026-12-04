@@ -159,10 +159,7 @@ func NewApplicationRouter(pool *pgxpool.Pool,token string,adminAssets,siteAssets
    w.Header().Set("Permissions-Policy","camera=(), microphone=(), geolocation=()")
    target:=req.Clone(req.Context())
    u:=*req.URL
-   switch u.Path{
-   case "/":u.Path="/index.html"
-   case "/privacy","/privacy/":u.Path="/privacy.html"
-   }
+   if u.Path=="/privacy"||u.Path=="/privacy/"{u.Path="/privacy.html"}
    target.URL=&u
    switch req.URL.Path{
    case "/","/privacy","/privacy/":
