@@ -116,6 +116,9 @@ jobs:
           done
           curl -fsS http://127.0.0.1:8080/ | grep -q 'TelegramBackup'
           curl -fsS http://127.0.0.1:8080/privacy | grep -q '隐私政策'
+          curl -fsS http://127.0.0.1:8080/sitemap.xml | grep -q '<loc>https://tg-backup.hcsi.cc/</loc>'
+          curl -fsS http://127.0.0.1:8080/sitemap.xml | grep -q '<loc>https://tg-backup.hcsi.cc/privacy</loc>'
+          curl -fsS http://127.0.0.1:8080/robots.txt | grep -q 'Sitemap: https://tg-backup.hcsi.cc/sitemap.xml'
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/admin)" = 308
           admin_html=$(curl -fsS http://127.0.0.1:8080/admin/)
           printf '%s' "$admin_html" | grep -q '/admin/assets/'

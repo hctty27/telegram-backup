@@ -9,7 +9,8 @@ website/
 ├── public/
 │   ├── index.html       # 官网首页
 │   ├── privacy.html     # 隐私政策
-│   └── robots.txt       # 搜索引擎抓取规则
+│   ├── robots.txt       # 搜索引擎抓取规则
+│   └── sitemap.xml      # 公开页面站点地图
 ├── assets.go            # Go embed 入口
 └── scripts/
     └── verify.mjs       # 页面、域名与路由检查
@@ -20,6 +21,7 @@ website/
 - `/`：`public/index.html`
 - `/privacy`、`/privacy/`：`public/privacy.html`
 - `/robots.txt`：`public/robots.txt`
+- `/sitemap.xml`：`public/sitemap.xml`
 - `/admin/`：React 管理后台
 - `/api/*`：Go 后端 API
 - 官网其他未知路径：HTTP 404
