@@ -138,7 +138,7 @@ for(const [label,type,options] of cases){
   return route.fulfill({status:404,body:"not found"});
  });
  try{
-  await page.goto("http://127.0.0.1:4173/");
+  await page.goto("http://127.0.0.1:4173/admin/");
   const adminToken=page.getByLabel("管理令牌",{exact:true});
   await adminToken.fill(token);
   assert.equal(await adminToken.getAttribute("type"),"password");

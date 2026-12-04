@@ -1,6 +1,6 @@
 # TelegramBackup 官网
 
-本目录是 TelegramBackup 官网与隐私政策的唯一源码入口，由 Cloudflare Worker `tg-backup-site` 提供服务。
+本目录是 TelegramBackup 官网与隐私政策的唯一源码入口。静态页面由项目自己的 Go 服务提供，与 React 管理后台一起打包进同一个 Docker 镜像，不部署到 Cloudflare Workers。
 
 ## 目录结构
 
@@ -10,54 +10,28 @@ website/
 │   ├── index.html       # 官网首页
 │   ├── privacy.html     # 隐私政策
 │   └── robots.txt       # 搜索引擎抓取规则
-├── src/
-│   └── index.js         # Worker 路由与安全响应头
-└── wrangler.toml        # Cloudflare Workers 配置
+├── assets.go            # Go embed 入口
+└── scripts/
+    └── verify.mjs       # 页面、域名与路由检查
 ```
-
-## 本地预览
-
-需要 Node.js 22 或更新版本：
-
-```sh
-cd website
-npx wrangler@4 dev
-```
-
-本地预览地址由 Wrangler 输出，默认使用 `http://localhost:8787`。
-
-## 部署
-
-部署前需要登录有权管理该 Cloudflare 账号的用户：
-
-```sh
-cd website
-npx wrangler@4 login
-npx wrangler@4 deploy
-```
-
-Worker 名称固定为 `tg-backup-site`。生产自定义域名由 Cloudflare Worker 现有配置管理；不要在未检查现有域名绑定的情况下另建 Worker 或删除旧绑定。
 
 ## URL 路由
 
 - `/`：`public/index.html`
 - `/privacy`、`/privacy/`：`public/privacy.html`
 - `/robots.txt`：`public/robots.txt`
-- 其他路径：返回 HTTP 404
-- 仅允许 GET / HEAD；其他方法返回 HTTP 405
+- `/admin/`：React 管理后台
+- `/api/*`：Go 后端 API
+- 官网其他未知路径：HTTP 404
 
-静态资源由 Cloudflare Workers Assets 提供，Worker 负责干净的隐私政策路由、404/405 和安全响应头。
+## 本地检查
 
+需要 Node.js 22 或更新版本：
 
-## GitHub 自动部署
+```sh
+node website/scripts/verify.mjs
+(cd web && npm ci --no-audit --no-fund && npm run build)
+go test ./...
+```
 
-Cloudflare Workers Builds 已连接到本仓库：
-
-- 生产分支：`main`
-- Worker：`tg-backup-site`
-- 项目根目录：`website/`
-- 仅当 `website/` 下的文件发生变化时触发构建。
-- 合并到 `main` 后自动部署生产 Worker。
-- 非生产分支使用独立的 Worker Preview，不直接覆盖生产域名。
-
-生产自定义域名仍由 Cloudflare 中现有的 `tg-backup-site` Worker 绑定管理。
+生产环境使用仓库根目录的 Dockerfile 构建一个镜像；官网、管理后台和 API 随同一个 Go 容器发布。香港服务器通过 Cloudflare Tunnel 将唯一公开域名 `tg-backup.hcsi.cc` 转发到 `http://telegram-backup:80`。Cloudflare 仅承担 DNS、Tunnel、CDN 和安全防护，不运行官网 Worker。

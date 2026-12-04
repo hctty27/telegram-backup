@@ -70,7 +70,7 @@ main.policy-content{max-width:850px;padding:54px 0 76px}
 <li>官网本身不接收 Telegram 媒体、Google Drive 文件或 OAuth 令牌。</li>
 </ul>
 <h2>5. 数据共享与第三方服务</h2>
-<p>备份功能需要与 Telegram 服务通信以获取部署者选择的会话内容，并与 Google API 通信以完成 Drive 授权和文件上传。官网托管于 Cloudflare Workers，Cloudflare 可能处理提供网页、安全防护和网络传输所需的基础请求数据。项目维护者不通过官网收集备份内容，也不出售或出租 Google 用户数据。</p>
+<p>备份功能需要与 Telegram 服务通信以获取部署者选择的会话内容，并与 Google API 通信以完成 Drive 授权和文件上传。官网由部署者运行的 TelegramBackup Go 服务提供，并通过 Cloudflare DNS、Tunnel、CDN 与安全防护对外访问；Cloudflare 可能按其服务规则处理提供网络传输、安全防护和缓存所需的基础请求数据。项目维护者不通过官网收集备份内容，也不出售或出租 Google 用户数据。</p>
 <p>自托管实例的服务器供应商、网络服务商及其日志策略由该实例的部署者选择和管理。部署者应自行审查其所使用的第三方服务及所在地区的适用法律。</p>
 <h2>6. 安全</h2>
 <p>Google Drive OAuth 配置和令牌在应用数据库中加密保存。除此之外，服务器系统、数据库、Telegram 会话凭据、管理员令牌、备份缓存和网络访问控制均由部署者负责保护。建议使用 HTTPS、限制服务器管理入口、及时更新系统和软件，并安全备份加密密钥。任何联网系统都无法保证绝对安全。</p>

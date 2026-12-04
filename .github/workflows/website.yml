@@ -1,15 +1,23 @@
-name: Website checks
+name: Website and route checks
 
 on:
   push:
     branches: [main]
     paths:
       - "website/**"
+      - "web/vite.config.ts"
+      - "cmd/server/main.go"
+      - "internal/api/dashboard.go"
+      - "Dockerfile"
       - ".github/workflows/website.yml"
   pull_request:
     branches: [main]
     paths:
       - "website/**"
+      - "web/vite.config.ts"
+      - "cmd/server/main.go"
+      - "internal/api/dashboard.go"
+      - "Dockerfile"
       - ".github/workflows/website.yml"
   workflow_dispatch:
 
@@ -27,8 +35,5 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Verify homepage, privacy policy, routes and shared layout
+      - name: Verify public pages, canonical host and Go route integration
         run: node website/scripts/verify.mjs
-      - name: Validate Cloudflare Worker bundle
-        working-directory: website
-        run: npx --yes wrangler@4 deploy --dry-run --outdir "$RUNNER_TEMP/tg-backup-site-dry-run"

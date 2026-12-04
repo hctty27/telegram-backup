@@ -133,9 +133,11 @@ curl -fsS -H "Authorization: Bearer $TGB_ADMIN_TOKEN" http://127.0.0.1:8080/api/
 
 ## 官网与隐私政策
 
-官网和隐私政策作为独立静态站点维护，源码位于 [`website/`](./website/)：
-- 官网：<https://tg-backup.hcsi.cc/>
+官网、隐私政策和 React 管理后台由同一个 Go 服务提供，源码位于 [`website/`](./website/) 与 [`web/`](./web/)：
+- 唯一官网及服务域名：<https://tg-backup.hcsi.cc/>
 - 隐私政策：<https://tg-backup.hcsi.cc/privacy>
-- 本地预览与部署说明：[website/README.md](./website/README.md)
+- 管理后台：<https://tg-backup.hcsi.cc/admin/>
+- 后端 API：`/api/*`
+- 页面、路由与部署说明：[website/README.md](./website/README.md)
 
-官网由 Cloudflare Worker `tg-backup-site` 提供服务，不依赖本项目的 Go API、数据库或 Docker 容器。
+官网静态文件与管理后台一起嵌入 TelegramBackup Go Docker 镜像。Cloudflare 只负责 DNS、Tunnel、CDN 和安全防护，不部署 Worker；香港服务器上的同一个 `telegram-backup` 容器提供官网、管理后台和 API。

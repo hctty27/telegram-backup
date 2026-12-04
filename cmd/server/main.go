@@ -25,6 +25,7 @@ import (
  "github.com/hctty27/telegram-backup/internal/storage"
  "github.com/hctty27/telegram-backup/internal/telegram"
  "github.com/hctty27/telegram-backup/web"
+ "github.com/hctty27/telegram-backup/website"
  "github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -61,6 +62,7 @@ func run()error{
   check,cancel:=context.WithTimeout(ctx,10*time.Second)
   err=pool.Ping(check);cancel();if err!=nil{return err}
   assets,err:=web.Assets();if err!=nil{return err}
+  siteAssets,err:=website.Assets();if err!=nil{return err}
   if os.Getenv("TGB_ENABLE_WORKERS")=="true"{
    box,err:=security.NewBox(os.Getenv("TGB_ENCRYPTION_KEY"));if err!=nil{return err}
    root:=os.Getenv("TGB_DATA_DIR");if root==""{root="/var/lib/telegram-backup"}
@@ -114,7 +116,7 @@ func run()error{
    if redirect:=os.Getenv("TGB_GOOGLE_REDIRECT_URI");redirect!=""{
     actions.OAuth,err=api.NewDriveOAuth(cloud,redirect);if err!=nil{return err}
    }
-   handler,err=api.NewDashboardRouter(pool,os.Getenv("TGB_ADMIN_TOKEN"),assets,actions.Routes)
+   handler,err=api.NewApplicationRouter(pool,os.Getenv("TGB_ADMIN_TOKEN"),assets,siteAssets,actions.Routes)
    if err!=nil{return err}
    if actions.OAuth!=nil{handler=actions.OAuth.Wrap(handler)}
    if err=jobs.Start(ctx);err!=nil{return err}
@@ -133,7 +135,7 @@ func run()error{
    }()
    slog.Info("realtime and polling backup engine enabled")
   }else{
-   handler,err=api.NewDashboardRouter(pool,os.Getenv("TGB_ADMIN_TOKEN"),assets)
+   handler,err=api.NewApplicationRouter(pool,os.Getenv("TGB_ADMIN_TOKEN"),assets,siteAssets)
    if err!=nil{return err}
    slog.Info("read-only dashboard; workers disabled")
   }
