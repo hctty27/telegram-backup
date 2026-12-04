@@ -47,13 +47,15 @@ assert.ok(robots.includes("Allow: /"));
 assert.ok(robots.includes("Disallow: /admin"));
 assert.ok(robots.includes("Disallow: /api/"));
 assert.ok(robots.includes("Sitemap: https://tg-backup.hcsi.cc/sitemap.xml"));
-assert.doesNotMatch(robots, /testnb\\.me|tgb\\.hcsi\\.cc/i);
-const sitemapURLs = [...sitemap.matchAll(/<loc>([^<]+)<\\/loc>/g)].map((match) => match[1]);
+assert.ok(!robots.includes("testnb.me"));
+assert.ok(!robots.includes("tgb.hcsi.cc"));
+const sitemapURLs = [...sitemap.matchAll(new RegExp("<loc>([^<]+)</loc>", "g"))].map((match) => match[1]);
 assert.deepEqual(sitemapURLs, [
   "https://tg-backup.hcsi.cc/",
   "https://tg-backup.hcsi.cc/privacy",
 ]);
-assert.doesNotMatch(sitemap, /testnb\\.me|tgb\\.hcsi\\.cc/i);
+assert.ok(!sitemap.includes("testnb.me"));
+assert.ok(!sitemap.includes("tgb.hcsi.cc"));
 assert.ok(router.includes('r.Get("/admin/*",adminHandler)'));
 assert.ok(router.includes('r.Get("/",siteHandler)'));
 assert.doesNotMatch(router, /u\.Path="\/index\.html"/);
